@@ -2,38 +2,82 @@
 
 use serde_json::{Map, Value};
 use tracing::field::{Field, Visit};
-use tracing::{Level, Subscriber};
+use tracing::subscriber::Interest;
+use tracing::{Level, Metadata, Subscriber};
 use tracing_subscriber::Layer;
-use tracing_subscriber::layer::Context;
-use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::filter::{Filtered, LevelFilter};
+use tracing_subscriber::layer::{Context, Filter};
+use tracing_subscriber::registry::{LookupSpan, Registry};
 
 use crate::capture::{LogEntry, QueryEntry};
 use crate::collect::{self, SharedCollector};
 use crate::oxray::{Mode, Oxray};
 use crate::sql::fingerprint;
 
-/// Tracing subscriber layer that records events inside `oxray.request`.
-#[derive(Clone)]
-pub struct OxrayTracingLayer {
+/// Layer returned by [`Oxray::tracing_layer`](crate::Oxray::tracing_layer). It
+/// records the events inside `oxray.request`.
+///
+/// It carries its own per-layer filter, so what Oxray reads never changes which
+/// events the app's other layers receive. `S` is the subscriber it is added to.
+pub type OxrayTracingLayer<S = Registry> = Filtered<Recorder, CaptureFilter, S>;
+
+/// Records the events that [`CaptureFilter`] lets through.
+pub struct Recorder {
     oxray: Oxray,
 }
 
-impl OxrayTracingLayer {
-    pub(crate) fn new(oxray: Oxray) -> Self {
-        Self { oxray }
+/// Per-layer filter of [`OxrayTracingLayer`]. In [`Mode::Disabled`] it asks for
+/// nothing.
+#[derive(Clone, Copy)]
+pub struct CaptureFilter {
+    mode: Mode,
+}
+
+pub(crate) fn layer<S>(oxray: Oxray) -> OxrayTracingLayer<S>
+where
+    S: Subscriber + for<'lookup> LookupSpan<'lookup> + 'static,
+{
+    let filter = CaptureFilter { mode: oxray.mode() };
+    Layer::<S>::with_filter(Recorder { oxray }, filter)
+}
+
+impl CaptureFilter {
+    fn records(self, metadata: &Metadata<'_>) -> bool {
+        self.mode == Mode::Dev && wants_target(metadata.target(), *metadata.level())
+    }
+}
+
+// This has to stay a per-layer filter. `Layer::enabled` filters for the whole
+// subscriber, so answering `false` there would drop the app's own logs.
+impl<S> Filter<S> for CaptureFilter {
+    fn enabled(&self, metadata: &Metadata<'_>, _ctx: &Context<'_, S>) -> bool {
+        self.records(metadata)
+    }
+
+    // The answer depends on the metadata and on a mode that never changes, so
+    // tracing can cache it for each callsite.
+    fn callsite_enabled(&self, metadata: &'static Metadata<'static>) -> Interest {
+        if self.records(metadata) {
+            Interest::always()
+        } else {
+            Interest::never()
+        }
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(match self.mode {
+            Mode::Dev => LevelFilter::TRACE,
+            Mode::Disabled => LevelFilter::OFF,
+        })
     }
 }
 
 struct Attached(SharedCollector);
 
-impl<S> Layer<S> for OxrayTracingLayer
+impl<S> Layer<S> for Recorder
 where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
 {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>, _ctx: Context<'_, S>) -> bool {
-        self.oxray.mode() == Mode::Dev && wants(metadata)
-    }
-
     fn on_new_span(
         &self,
         attrs: &tracing::span::Attributes<'_>,
@@ -112,20 +156,22 @@ where
     })
 }
 
-fn wants(metadata: &tracing::Metadata<'_>) -> bool {
-    let target = metadata.target();
-    if target == "oxray" || target == "oxray::outgoing" || target.starts_with("oxray::outgoing::") {
-        return *metadata.level() <= Level::TRACE;
+fn wants_target(target: &str, level: Level) -> bool {
+    if within(target, "oxray") {
+        return target == "oxray" || within(target, "oxray::outgoing");
     }
-    if target.starts_with("oxray::") {
-        return false;
-    }
-    for prefix in ["hyper", "h2", "tokio", "tower", "rustls", "reqwest"] {
-        if target == prefix || target.starts_with(&format!("{prefix}::")) {
-            return false;
-        }
-    }
-    *metadata.level() <= Level::DEBUG
+    let noisy = ["hyper", "h2", "tokio", "tower", "rustls", "reqwest"]
+        .iter()
+        .any(|dependency| within(target, dependency));
+    !noisy && level <= Level::DEBUG
+}
+
+// The module `root` and everything under it. It runs for every filtered event,
+// so it must not allocate.
+fn within(target: &str, root: &str) -> bool {
+    target
+        .strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
 }
 
 fn level_name(level: &Level) -> &'static str {
@@ -286,4 +332,39 @@ pub(crate) fn warn_if_global_filter_blocks(oxray: &Oxray) {
         target: "oxray",
         "Oxray's span or sqlx events are disabled by a global filter; add oxray=trace,sqlx::query=debug"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::Level;
+
+    use super::wants_target;
+
+    #[test]
+    fn dependency_modules_are_skipped_without_matching_lookalikes() {
+        for root in ["hyper", "h2", "tokio", "tower", "rustls", "reqwest"] {
+            assert!(!wants_target(root, Level::ERROR), "{root}");
+            assert!(
+                !wants_target(&format!("{root}::client"), Level::ERROR),
+                "{root}"
+            );
+            assert!(
+                wants_target(&format!("{root}_extra"), Level::DEBUG),
+                "{root}"
+            );
+        }
+        assert!(wants_target("app", Level::DEBUG));
+        assert!(!wants_target("app", Level::TRACE));
+    }
+
+    #[test]
+    fn only_oxrays_own_markers_are_read() {
+        assert!(wants_target("oxray", Level::TRACE));
+        assert!(wants_target("oxray::outgoing", Level::TRACE));
+        assert!(wants_target("oxray::outgoing::send", Level::TRACE));
+        assert!(!wants_target("oxray::outgoing_extra", Level::ERROR));
+        assert!(!wants_target("oxray::layer", Level::ERROR));
+        assert!(wants_target("oxray_app", Level::DEBUG));
+        assert!(!wants_target("oxray_app", Level::TRACE));
+    }
 }

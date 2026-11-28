@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Once};
 
 use axum::Router;
+use tracing::Subscriber;
+use tracing_subscriber::registry::LookupSpan;
 
 use crate::Capture;
 use crate::api;
@@ -115,8 +117,14 @@ impl Oxray {
     }
 
     /// Tracing layer that records logs and sqlx queries for the active request.
-    pub fn tracing_layer(&self) -> OxrayTracingLayer {
-        OxrayTracingLayer::new(self.clone())
+    ///
+    /// It filters only for itself: the app's other layers receive the same
+    /// events with it or without it.
+    pub fn tracing_layer<S>(&self) -> OxrayTracingLayer<S>
+    where
+        S: Subscriber + for<'lookup> LookupSpan<'lookup> + 'static,
+    {
+        crate::trace::layer(self.clone())
     }
 
     /// Reqwest middleware that records outgoing calls made inside a request.
