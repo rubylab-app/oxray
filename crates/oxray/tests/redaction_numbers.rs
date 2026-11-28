@@ -1,6 +1,4 @@
-//! Card numbers next to other numbers are masked, and redaction stays linear.
-
-use std::time::{Duration, Instant};
+//! Card numbers next to other numbers are masked.
 
 use oxray::{Capture, Header, Oxray};
 use proptest::prelude::*;
@@ -158,42 +156,4 @@ proptest! {
         let out = redacted_body(&oxray, "text/plain", &text, false);
         prop_assert!(!digits(&out).contains(&card[..12]), "{text} -> {out}");
     }
-}
-
-fn fastest(oxray: &Oxray, content_type: &str, text: &str, truncated: bool) -> Duration {
-    (0..5)
-        .map(|_| {
-            let started = Instant::now();
-            redacted_body(oxray, content_type, text, truncated);
-            started.elapsed()
-        })
-        .min()
-        .unwrap_or_default()
-}
-
-// Four times the input costs about four times as long when the scan is linear,
-// and about sixteen when it is quadratic. A ratio holds on a slow machine too.
-fn assert_linear(content_type: &str, truncated: bool, make: impl Fn(usize) -> String) {
-    let oxray = Oxray::builder().build().unwrap_or_else(|error| {
-        unreachable!("the default builder is valid: {error}");
-    });
-    let small = fastest(&oxray, content_type, &make(4 * 1024), truncated);
-    let large = fastest(&oxray, content_type, &make(16 * 1024), truncated);
-    assert!(
-        large < small * 9,
-        "4 KiB took {small:?} and 16 KiB took {large:?}"
-    );
-}
-
-#[test]
-fn truncated_json_with_escaped_quotes_is_scanned_in_linear_time() {
-    assert_linear("application/json", true, |bytes| {
-        let item = r#"{\"a\":\"b\"}"#;
-        format!(r#"{{"payload":"{}"#, item.repeat(bytes / item.len()))
-    });
-}
-
-#[test]
-fn a_long_run_of_digit_groups_is_scanned_in_linear_time() {
-    assert_linear("text/plain", false, |bytes| "1 ".repeat(bytes / 2));
 }

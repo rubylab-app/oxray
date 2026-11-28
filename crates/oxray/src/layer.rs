@@ -23,7 +23,7 @@ use tower_layer::Layer;
 use tower_service::Service;
 use tracing::Instrument;
 
-use crate::capture::{BodyCapture, BodyEncoding, Capture, Flags, Header, Message};
+use crate::capture::{BodyCapture, BodyEncoding, Capture, Flags, Header, Message, utf8_text};
 use crate::oxray::{Mode, Oxray};
 
 /// Layer returned by [`Oxray::layer`](crate::Oxray::layer).
@@ -397,17 +397,17 @@ fn body_from_buf(
             omitted_reason: Some(omit_reason(content_type.as_deref())),
         };
     }
-    match String::from_utf8(data.clone()) {
-        Ok(text) => BodyCapture {
+    match utf8_text(&data, truncated) {
+        Some(text) => BodyCapture {
             content_type,
             size_bytes: content_length.or_else(|| u64::try_from(data.len()).ok()),
             captured_bytes: u64::try_from(data.len()).unwrap_or(u64::MAX),
             encoding: BodyEncoding::Utf8,
-            text: Some(text),
+            text: Some(text.to_owned()),
             truncated,
             omitted_reason: None,
         },
-        Err(_) => BodyCapture {
+        None => BodyCapture {
             content_type,
             size_bytes: content_length,
             captured_bytes: u64::try_from(data.len()).unwrap_or(u64::MAX),

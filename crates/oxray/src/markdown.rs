@@ -1,5 +1,6 @@
 //! Markdown rendering for the "Copy as Markdown" contract.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use crate::capture::{BodyCapture, BodyEncoding, Capture, ErrorKind, Message, QueryEntry};
@@ -23,17 +24,19 @@ impl Capture {
 
 fn render(capture: &Capture) -> String {
     let mut doc = Doc::default();
-    let title_path = capture
-        .matched_path
-        .as_deref()
-        .unwrap_or(capture.path.as_str());
+    let title_path = one_line(
+        capture
+            .matched_path
+            .as_deref()
+            .unwrap_or(capture.path.as_str()),
+    );
     let status = match capture.status {
         Some(code) => code.to_string(),
         None => "no response".to_owned(),
     };
     doc.push(format!(
         "## {} {title_path} → {status} in {}",
-        capture.method,
+        one_line(&capture.method),
         format_duration(Duration::from_micros(capture.duration_us)),
     ));
     doc.push(format!(
@@ -41,9 +44,13 @@ fn render(capture: &Capture) -> String {
         capture.started_at, capture.id
     ));
     match capture.matched_path.as_deref() {
-        None => doc.push(format!("- Route: none (path {})", capture.path)),
+        None => doc.push(format!("- Route: none (path {})", one_line(&capture.path))),
         Some(matched) if matched != capture.path => {
-            doc.push(format!("- Route: {matched} (path {})", capture.path));
+            doc.push(format!(
+                "- Route: {} (path {})",
+                one_line(matched),
+                one_line(&capture.path)
+            ));
         }
         Some(_) => {}
     }
@@ -76,15 +83,15 @@ fn render(capture: &Capture) -> String {
             let outcome = match call.status {
                 Some(code) => code.to_string(),
                 None => match &call.error {
-                    Some(error) => format!("error: {error}"),
+                    Some(error) => format!("error: {}", one_line(error)),
                     None => "no response".to_owned(),
                 },
             };
             doc.push(format!(
                 "{}. {} {} → {outcome} in {}",
                 index + 1,
-                call.method,
-                call.url,
+                one_line(&call.method),
+                one_line(&call.url),
                 format_duration(Duration::from_micros(call.duration_us)),
             ));
         }
@@ -95,18 +102,19 @@ fn render(capture: &Capture) -> String {
         for error in &capture.errors {
             // Compared by value so future `ErrorKind` variants fall through
             // to the plain error line even though the enum is `non_exhaustive`.
+            let message = one_line(&error.message);
             let line = if error.kind == ErrorKind::Panic {
                 match &error.location {
-                    Some(location) => format!("- panic at {location}: {}", error.message),
-                    None => format!("- panic: {}", error.message),
+                    Some(location) => format!("- panic at {}: {message}", one_line(location)),
+                    None => format!("- panic: {message}"),
                 }
             } else if error.kind == ErrorKind::ErrorEvent {
                 match &error.target {
-                    Some(target) => format!("- error {target}: {}", error.message),
-                    None => format!("- error: {}", error.message),
+                    Some(target) => format!("- error {}: {message}", one_line(target)),
+                    None => format!("- error: {message}"),
                 }
             } else {
-                format!("- error: {}", error.message)
+                format!("- error: {message}")
             };
             doc.push(line);
         }
@@ -116,7 +124,12 @@ fn render(capture: &Capture) -> String {
         doc.push(format!("### Logs ({})", capture.logs.len()));
         let shown = capture.logs.len().min(MAX_LOG_LINES);
         for log in &capture.logs[..shown] {
-            doc.push(format!("- {} {}: {}", log.level, log.target, log.message));
+            doc.push(format!(
+                "- {} {}: {}",
+                one_line(&log.level),
+                one_line(&log.target),
+                one_line(&log.message)
+            ));
         }
         if capture.logs.len() > MAX_LOG_LINES {
             doc.push(format!("…and {} more", capture.logs.len() - MAX_LOG_LINES));
@@ -231,7 +244,7 @@ fn render_queries(doc: &mut Doc, capture: &Capture) {
     heading.push(')');
     doc.push(heading);
     for (index, (fingerprint, entries)) in groups.iter().enumerate() {
-        let sql = inline_code(entries[0].sql.as_str());
+        let sql = inline_code(&joined_lines(&entries[0].sql, " "));
         let marker = if capture
             .n_plus_one
             .iter()
@@ -270,6 +283,31 @@ fn render_queries(doc: &mut Doc, capture: &Capture) {
             ));
         }
     }
+}
+
+/// Text that goes outside a fenced block stays on its line. A line break would
+/// let text from a request add headings or instructions of its own.
+fn one_line(text: &str) -> Cow<'_, str> {
+    if text.contains(is_line_break) {
+        Cow::Owned(joined_lines(text, " ⏎ "))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn joined_lines(text: &str, separator: &str) -> String {
+    text.split(is_line_break)
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+fn is_line_break(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
 }
 
 /// `1 value` / `n values`.

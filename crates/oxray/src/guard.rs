@@ -65,14 +65,26 @@ fn host_header<B>(request: &Request<B>) -> Option<String> {
 }
 
 fn loopback_host(host: &str) -> bool {
-    matches!(hostname(host), "localhost" | "127.0.0.1" | "::1")
+    matches!(hostname(host), Some("localhost" | "127.0.0.1" | "::1"))
 }
 
-fn hostname(host: &str) -> &str {
-    if let Some(rest) = host.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or(rest);
-    }
-    host.split(':').next().unwrap_or(host)
+/// The name in a `Host` value or in an origin, or nothing unless it is exactly
+/// a name with an optional numeric port.
+fn hostname(authority: &str) -> Option<&str> {
+    let (name, port) = match authority.strip_prefix('[') {
+        Some(rest) => {
+            let (name, after) = rest.split_once(']')?;
+            let port = match after {
+                "" => "",
+                _ => after.strip_prefix(':')?,
+            };
+            (name, port)
+        }
+        None => authority.split_once(':').unwrap_or((authority, "")),
+    };
+    port.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then_some(name)
 }
 
 fn origin_matches(origin: &str, host: &str) -> bool {
@@ -80,5 +92,8 @@ fn origin_matches(origin: &str, host: &str) -> bool {
         return false;
     };
     let origin_host = origin_host.split('/').next().unwrap_or(origin_host);
-    hostname(origin_host).eq_ignore_ascii_case(hostname(host))
+    matches!(
+        (hostname(origin_host), hostname(host)),
+        (Some(origin), Some(host)) if origin.eq_ignore_ascii_case(host)
+    )
 }
