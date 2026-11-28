@@ -2,6 +2,12 @@
 
 An X-ray for every request in your Axum app.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/rubylab-app/oxray/main/assets/readme/hero-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/rubylab-app/oxray/main/assets/readme/hero-light.png">
+  <img alt="Oxray showing a failed webhook and the 15 queries it ran" src="https://raw.githubusercontent.com/rubylab-app/oxray/main/assets/readme/hero-light.png">
+</picture>
+
 Oxray is a process-local request inspector. For each request it keeps the exchange, the tracing events inside that request, the sqlx queries, and the outgoing calls made with its reqwest middleware, then serves a UI and a JSON API under a mount path. It is for someone building an Axum API on their own machine, especially one that takes webhooks, talks to other services, or handles payment-like payloads. It is not an APM, and it does not run in production: a release build does not record anything.
 
 Add it from crates.io:
@@ -83,7 +89,7 @@ Calls made with any other client are not recorded. The middleware attaches a cal
 | `Dev` | A debug build, unless `OXRAY=off` | Serves the UI and the API | Records requests outside the mount |
 | `Disabled` | A release build, or `OXRAY=off` in any build | Answers 404 | Lets the request through and stores nothing |
 
-`OXRAY=off` is the only environment variable Oxray reads, and it can only turn recording off. Nothing in the environment turns a release build on. 0.1.0 has no staging opt-in.
+`OXRAY=off` is the only environment variable Oxray reads, and it can only turn recording off. Nothing in the environment turns a release build on. 0.1 has no staging opt-in.
 
 In Dev, a request is allowed through the mount only when all of these hold:
 
@@ -113,17 +119,17 @@ These routes live under the mount:
 
 Oxray does not record requests to its own mount. On every other response it sets `x-oxray-id` to the capture id. `.response_header(false)` turns that header off.
 
-The UI is a list and a detail pane. The detail tabs in 0.1.0 are Request, Response, Queries, Outgoing, and Logs. While the list is empty it polls `GET /api/captures` every 2 seconds. After the first capture it stops polling; Refresh, the `r` key, and coming back to the tab load it again. `j` / `k` move the selection, Enter opens it, Esc returns to the list when the width is a single column, and `t` cycles the theme. The choice is stored in `localStorage['oxray.theme']`.
+The UI is a list and a detail pane. The detail tabs in 0.1 are Request, Response, Queries, Outgoing, and Logs. While the list is empty it polls `GET /api/captures` every 2 seconds. After the first capture it stops polling; Refresh, the `r` key, and coming back to the tab load it again. `j` / `k` move the selection, Enter opens it, Esc returns to the list when the width is a single column, and `t` cycles the theme. The choice is stored in `localStorage['oxray.theme']`.
 
 ## What a capture holds
 
 One capture is one request:
 
 - Method, concrete path, and the Axum route template when `MatchedPath` is set. A request that matched no route keeps the concrete path.
-- Status and duration. A handler that panics before writing a response can leave status empty. 0.1.0 does not record a panic location.
+- Status and duration. A handler that panics before writing a response can leave status empty. 0.1 does not record a panic location.
 - Request and response headers, query string, and bodies. Each body is kept up to `body_limit` (64 KiB). Past that, the capture is marked truncated.
 - Tracing events emitted while the `oxray.request` span is active: level, target, message, and fields.
-- sqlx queries from `sqlx::query` events: the statement and the duration. They are listed one by one. The default fingerprint treats three identical statements as N+1 (`.n_plus_one_threshold`), but 0.1.0 does not group them in the UI.
+- sqlx queries from `sqlx::query` events: the statement and the duration. They are listed one by one. The default fingerprint treats three identical statements as N+1 (`.n_plus_one_threshold`), but 0.1 does not group them in the UI.
 - Outgoing HTTP from `reqwest_middleware()`, when that feature is on: method, URL, status, duration, headers, and bodies.
 
 The store is in memory. It keeps at most 1,000 captures and 64 MiB (`.max_captures`, `.max_bytes`). Restarting the process drops them. `.body_limit`, `.max_captures`, and `.max_bytes` reject zero.
@@ -151,15 +157,15 @@ cargo xtask seed --url http://127.0.0.1:4175
 
 `seed` sends fixed requests. The newest row is `POST /webhooks/{psp}`. Open <http://127.0.0.1:4175/_oxray/>.
 
-![Request list, light](assets/readme/list-light.png)
+![Request list, light](https://raw.githubusercontent.com/rubylab-app/oxray/main/assets/readme/list-light.png)
 
-![Webhook detail, light](assets/readme/detail-light.png)
+![Webhook detail, light](https://raw.githubusercontent.com/rubylab-app/oxray/main/assets/readme/detail-light.png)
 
-![Request list, dark](assets/readme/list-dark.png)
+![Request list, dark](https://raw.githubusercontent.com/rubylab-app/oxray/main/assets/readme/list-dark.png)
 
-![Webhook detail, dark](assets/readme/detail-dark.png)
+![Webhook detail, dark](https://raw.githubusercontent.com/rubylab-app/oxray/main/assets/readme/detail-dark.png)
 
-[Keyboard walkthrough of that webhook](assets/readme/f1-light.webm)
+[Keyboard walkthrough of that webhook](https://github.com/rubylab-app/oxray/blob/main/assets/readme/f1-light.webm)
 
 `serve --mount /debug/oxray` moves the UI. The demo's default mount is `/_oxray`.
 
@@ -187,7 +193,7 @@ let capture = oxray.capture(&id).unwrap();
 assert_eq!(status, StatusCode::OK, "{}", capture.markdown());
 ```
 
-## What 0.1.0 does not do
+## What 0.1 does not do
 
 No persistence across restarts, no live updates, no search, no staging mode, no MCP, no panic backtrace, no "copy as cURL" or copy-as-Markdown button, and no N+1 grouping in the list. Those are outside this version.
 
