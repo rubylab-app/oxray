@@ -10,9 +10,11 @@ use reqwest::ResponseBuilderExt;
 
 use crate::capture::Header;
 use crate::collect::OutgoingState;
-use crate::oxray::Oxray;
+use crate::oxray::{Mode, Oxray};
 
 /// Middleware that tees an outgoing response into the active capture.
+///
+/// In [`Mode::Disabled`](crate::Mode::Disabled) it only forwards the call.
 #[derive(Clone)]
 pub struct OxrayMiddleware {
     oxray: Oxray,
@@ -32,6 +34,9 @@ impl reqwest_middleware::Middleware for OxrayMiddleware {
         extensions: &mut http::Extensions,
         next: reqwest_middleware::Next<'_>,
     ) -> reqwest_middleware::Result<reqwest::Response> {
+        if self.oxray.mode() == Mode::Disabled {
+            return next.run(req, extensions).await;
+        }
         let started = Instant::now();
         let state = Arc::new(std::sync::Mutex::new(OutgoingState {
             method: req.method().to_string(),
