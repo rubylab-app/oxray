@@ -191,6 +191,10 @@ fn verify(root: &Path) -> Result<()> {
     let harness = load_harness(root)?;
     lock_thresholds(&harness)?;
     let current = rank(&harness.milestone)?;
+    let skip_visual = skips_visual(
+        cfg!(target_os = "macos"),
+        std::env::var("OXRAY_SKIP_VISUAL").ok().as_deref(),
+    )?;
     ensure_node()?;
     npm_ci(root)?;
     for name in VALIDATIONS {
@@ -198,16 +202,33 @@ fn verify(root: &Path) -> Result<()> {
             .validations
             .get(name)
             .with_context(|| format!("harness.toml is missing validation {name}"))?;
-        if rank(&gate.since)? <= current {
+        if rank(&gate.since)? > current {
+            writeln_stdout(&format!("== {name} skipped (since {})", gate.since))?;
+        } else if name == "v9" && skip_visual {
+            writeln_stdout("== v9 skipped (OXRAY_SKIP_VISUAL: the Linux job runs it)")?;
+        } else {
             writeln_stdout(&format!("== {name}"))?;
             run_validation(root, &harness, name)?;
-        } else {
-            writeln_stdout(&format!("== {name} skipped (since {})", gate.since))?;
         }
     }
     assert_active_tests(root, &harness)?;
-    writeln_stdout("verify passed")?;
+    writeln_stdout(if skip_visual {
+        "verify passed without v9"
+    } else {
+        "verify passed"
+    })?;
     Ok(())
+}
+
+// V9 only runs inside the Playwright Docker image, and GitHub's macOS runners
+// have no Docker. The macOS CI job opts out; every other host runs V9.
+fn skips_visual(macos: bool, flag: Option<&str>) -> Result<bool> {
+    match flag {
+        None | Some("" | "0") => Ok(false),
+        Some("1") if macos => Ok(true),
+        Some("1") => bail!("OXRAY_SKIP_VISUAL is only for the macOS CI job"),
+        Some(other) => bail!("OXRAY_SKIP_VISUAL must be 0 or 1, found {other}"),
+    }
 }
 
 fn run_validation(root: &Path, harness: &Harness, name: &str) -> Result<()> {
@@ -899,4 +920,23 @@ fn writeln_stdout(message: &str) -> Result<()> {
     use std::io::Write;
     writeln!(std::io::stdout(), "{message}")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::skips_visual;
+
+    #[test]
+    fn visual_checks_run_unless_the_macos_job_opts_out() {
+        assert!(!skips_visual(true, None).unwrap());
+        assert!(!skips_visual(true, Some("0")).unwrap());
+        assert!(!skips_visual(false, None).unwrap());
+        assert!(skips_visual(true, Some("1")).unwrap());
+    }
+
+    #[test]
+    fn only_macos_can_skip_visual_checks() {
+        assert!(skips_visual(false, Some("1")).is_err());
+        assert!(skips_visual(true, Some("yes")).is_err());
+    }
 }
