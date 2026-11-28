@@ -29,6 +29,12 @@ const DEFAULT_HEADERS: &[&str] = &[
 
 const MASKED: &str = "[redacted]";
 
+const SHORTEST_NUMBER: usize = 13;
+const LONGEST_NUMBER: usize = 19;
+// A key that an escaped quote opens is read only up to this length. Without a
+// cap every such quote would reread the rest of the string.
+const LONGEST_ESCAPED_KEY: usize = 256;
+
 /// Rules used to redact one capture.
 #[derive(Clone, Debug)]
 pub struct Redactor {
@@ -373,26 +379,35 @@ fn tolerant_json(
 ) -> String {
     let mut output = String::with_capacity(text.len());
     let bytes = text.as_bytes();
+    let quotes = unescaped_quotes(text);
+    let mut later = 0;
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'"'
-            && let Some(key_end) = closing_quote(text, index)
-        {
-            let key = &text[index + 1..key_end];
-            let after = skip_ws(text, key_end + 1);
-            if after < text.len()
-                && text.as_bytes()[after] == b':'
-                && redactor.sensitive_key(&normalize_key(key))
+        if bytes[index] == b'"' {
+            // `quotes[later]` becomes the quote that closes a key opened here.
+            while quotes.get(later).is_some_and(|quote| *quote <= index) {
+                later += 1;
+            }
+            let escaped = later == 0 || quotes[later - 1] != index;
+            if let Some(&key_end) = quotes.get(later)
+                && (!escaped || key_end - index - 1 <= LONGEST_ESCAPED_KEY)
             {
-                output.push_str(&text[index..=key_end]);
-                output.push(':');
-                output.push_str(&format!("\"{MASKED}\""));
-                redactions.push(Redaction {
-                    path: format!("{prefix}/{}", escape_pointer(key)),
-                    rule: "sensitive_key".to_owned(),
-                });
-                index = skip_value(text, skip_ws(text, after + 1));
-                continue;
+                let key = &text[index + 1..key_end];
+                let after = skip_ws(text, key_end + 1);
+                if after < text.len()
+                    && text.as_bytes()[after] == b':'
+                    && redactor.sensitive_key(&normalize_key(key))
+                {
+                    output.push_str(&text[index..=key_end]);
+                    output.push(':');
+                    output.push_str(&format!("\"{MASKED}\""));
+                    redactions.push(Redaction {
+                        path: format!("{prefix}/{}", escape_pointer(key)),
+                        rule: "sensitive_key".to_owned(),
+                    });
+                    index = skip_value(text, skip_ws(text, after + 1));
+                    continue;
+                }
             }
         }
         output.push(text[index..].chars().next().unwrap_or(' '));
@@ -403,6 +418,19 @@ fn tolerant_json(
             .unwrap_or(1);
     }
     mask_secrets(&output, prefix, redactions)
+}
+
+// Every quote that an even number of backslashes precedes, in order.
+fn unescaped_quotes(text: &str) -> Vec<usize> {
+    let mut quotes = Vec::new();
+    let mut escaped = false;
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == b'"' && !escaped {
+            quotes.push(index);
+        }
+        escaped = byte == b'\\' && !escaped;
+    }
+    quotes
 }
 
 fn closing_quote(text: &str, open: usize) -> Option<usize> {
@@ -483,33 +511,129 @@ fn skip_container(text: &str, start: usize) -> usize {
 }
 
 fn mask_secrets(text: &str, path: &str, redactions: &mut Vec<Redaction>) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut output = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut output = String::new();
+    let mut copied = 0;
     let mut index = 0;
-    let mut changed = false;
-    while index < chars.len() {
-        if chars[index].is_ascii_digit() {
-            let (end, digits) = read_number(&chars, index);
-            if let Some(rule) = classify(&digits) {
-                output.push_str(&mask_digits(&digits));
-                changed = true;
-                index = end;
-                if !redactions
-                    .iter()
-                    .any(|item| item.path == path && item.rule == rule)
-                {
-                    redactions.push(Redaction {
-                        path: path.to_owned(),
-                        rule: rule.to_owned(),
-                    });
-                }
-                continue;
+    while index < bytes.len() {
+        if !bytes[index].is_ascii_digit() {
+            index += 1;
+            continue;
+        }
+        let run = Run::read(bytes, index);
+        for secret in run.secrets() {
+            output.push_str(&text[copied..run.positions[secret.first]]);
+            output.push_str(&mask_digits(&run.digits[secret.first..secret.end]));
+            copied = run.positions[secret.end - 1] + 1;
+            if !redactions
+                .iter()
+                .any(|item| item.path == path && item.rule == secret.rule)
+            {
+                redactions.push(Redaction {
+                    path: path.to_owned(),
+                    rule: secret.rule.to_owned(),
+                });
             }
         }
-        output.push(chars[index]);
-        index += 1;
+        index = run.end;
     }
-    if changed { output } else { text.to_owned() }
+    // A secret always ends after the first byte, so zero means there was none.
+    if copied == 0 {
+        return text.to_owned();
+    }
+    output.push_str(&text[copied..]);
+    output
+}
+
+/// Digits that single spaces or hyphens may split into groups.
+struct Run {
+    digits: String,
+    /// Where each digit is in the text.
+    positions: Vec<usize>,
+    /// The index in `digits` where each group starts.
+    groups: Vec<usize>,
+    /// The first byte after the run.
+    end: usize,
+}
+
+/// Digits `first..end` of a run, which have to be masked.
+struct Secret {
+    first: usize,
+    end: usize,
+    rule: &'static str,
+}
+
+impl Run {
+    fn read(bytes: &[u8], start: usize) -> Self {
+        let mut run = Self {
+            digits: String::new(),
+            positions: Vec::new(),
+            groups: vec![0],
+            end: start,
+        };
+        while let Some(&byte) = bytes.get(run.end) {
+            if byte.is_ascii_digit() {
+                run.digits.push(char::from(byte));
+                run.positions.push(run.end);
+            } else if matches!(byte, b' ' | b'-')
+                && bytes.get(run.end + 1).is_some_and(u8::is_ascii_digit)
+            {
+                run.groups.push(run.digits.len());
+            } else {
+                break;
+            }
+            run.end += 1;
+        }
+        run
+    }
+
+    /// In order and without overlaps. A card number can sit among other
+    /// numbers, so each stretch of whole groups is checked, and in each group
+    /// the longest tail, for a number glued to digits in front of it. Last
+    /// comes the longest tail of what is still left of the run.
+    fn secrets(&self) -> Vec<Secret> {
+        let length = self.digits.len();
+        let mut found = Vec::new();
+        for (group, &first) in self.groups.iter().enumerate() {
+            let mut ends = self.groups[group + 1..].iter().copied().chain([length]);
+            for end in ends.clone().take_while(|end| end - first <= LONGEST_NUMBER) {
+                if let Some(rule) = classify(&self.digits[first..end]) {
+                    merge(&mut found, Secret { first, end, rule });
+                }
+            }
+            if let Some(end) = ends.next()
+                && let Some(glued) = self.tail(first + 1, end)
+            {
+                merge(&mut found, glued);
+            }
+        }
+        // It starts after what is already hidden. One that reached back would
+        // grow that mask over the numbers that follow a card, and a shorter
+        // tail after it would never be tried.
+        let covered = found.last().map_or(0, |secret| secret.end);
+        found.extend(self.tail(covered, length));
+        found
+    }
+
+    /// The longest number that ends at `end` and starts at `from` or later.
+    fn tail(&self, from: usize, end: usize) -> Option<Secret> {
+        (from.max(end.saturating_sub(LONGEST_NUMBER))..end).find_map(|first| {
+            classify(&self.digits[first..end]).map(|rule| Secret { first, end, rule })
+        })
+    }
+}
+
+/// Adds a secret that does not start before the last one, joining an overlap.
+fn merge(found: &mut Vec<Secret>, secret: Secret) {
+    match found.last_mut() {
+        Some(last) if secret.first < last.end => {
+            last.end = last.end.max(secret.end);
+            if secret.rule == "clabe" {
+                last.rule = secret.rule;
+            }
+        }
+        _ => found.push(secret),
+    }
 }
 
 fn mask_edge_digits(text: &str, path: &str, redactions: &mut Vec<Redaction>) -> String {
@@ -541,32 +665,11 @@ fn mask_edge_digits(text: &str, path: &str, redactions: &mut Vec<Redaction>) -> 
     output
 }
 
-fn read_number(chars: &[char], start: usize) -> (usize, String) {
-    let mut digits = String::new();
-    let mut index = start;
-    while index < chars.len() {
-        if chars[index].is_ascii_digit() {
-            digits.push(chars[index]);
-            index += 1;
-            continue;
-        }
-        if (chars[index] == ' ' || chars[index] == '-')
-            && index + 1 < chars.len()
-            && chars[index + 1].is_ascii_digit()
-        {
-            index += 1;
-            continue;
-        }
-        break;
-    }
-    (index, digits)
-}
-
 fn classify(digits: &str) -> Option<&'static str> {
     if digits.len() == 18 && clabe_ok(digits) {
         return Some("clabe");
     }
-    if (13..=19).contains(&digits.len()) && luhn_ok(digits) {
+    if (SHORTEST_NUMBER..=LONGEST_NUMBER).contains(&digits.len()) && luhn_ok(digits) {
         return Some("pan");
     }
     None
