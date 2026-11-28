@@ -1,6 +1,7 @@
 import type { Page, TestInfo } from "@playwright/test";
 import { expect, test } from "@playwright/test";
 import {
+  detailHeading,
   fontsReady,
   installCaptures,
   installFailure,
@@ -22,7 +23,7 @@ async function shot(
 test("@visual empty", async ({ page }, testInfo) => {
   await prepare(page, testInfo);
   await page.goto("./");
-  await expect(page.getByText("Waiting for the first request…")).toBeVisible();
+  await expect(page.getByText("Oxray is running.")).toBeVisible();
   await shot(page, testInfo, "empty");
 });
 
@@ -57,8 +58,25 @@ test("@visual error", async ({ page }, testInfo) => {
   await shot(page, testInfo, "error");
 });
 
+test("@visual offline", async ({ page }, testInfo) => {
+  await prepare(page, testInfo);
+  await installCaptures(page);
+  await page.goto("./");
+  await expect(page.getByText("/webhooks/{psp}").first()).toBeVisible();
+  await page.route(
+    (url) => url.pathname.endsWith("/api/captures"),
+    async (route) => {
+      await route.abort();
+    },
+  );
+  await page.keyboard.press("r");
+  await expect(page.getByText("Can't reach the app. Retrying…")).toBeVisible();
+  await shot(page, testInfo, "offline");
+});
+
 test("@visual redacted", async ({ page }, testInfo) => {
   await openDetail(page, testInfo, "0193f2c4-7a1e-7c3d-9f42-6b1d2e8a51c7");
+  await page.getByRole("tab", { name: "Request", exact: true }).click();
   await expect(page.getByText("•••• 4242")).toBeVisible();
   await expect(
     page.getByText("redacted", { exact: true }).first(),
@@ -127,5 +145,5 @@ async function openDetail(
   await prepare(page, testInfo);
   await installCaptures(page);
   await showCapture(page, id);
-  await expect(page.getByRole("heading").first()).toBeVisible();
+  await expect(detailHeading(page)).toBeVisible();
 }

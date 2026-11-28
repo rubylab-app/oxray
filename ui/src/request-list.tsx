@@ -1,26 +1,28 @@
 import { ArrowUpRight, Database, EyeOff, Scissors } from "lucide-preact";
 import type { ComponentType } from "preact";
-import { useEffect, useRef } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef } from "preact/hooks";
 import { formatDuration } from "./format/duration";
 import { formatAbsolute, formatRelative } from "./format/time";
 import type { CaptureSummary } from "./model/capture";
-import { RouteLabel, StatusMark } from "./pieces";
+import { CopyButton, RouteLabel, StatusMark } from "./pieces";
 import { useRowVirtualizer } from "./virtual";
 
-const INSTALL = `.with(oxray.tracing_layer())
-.merge(oxray.router())
-.layer(oxray.layer());`;
-
 const rowGrid =
-  "grid h-8 w-full grid-cols-[56px_64px_minmax(160px,1fr)_88px_96px] items-center gap-x-3 px-4 text-left @min-[680px]:grid-cols-[88px_56px_64px_minmax(160px,1fr)_88px_96px]";
+  "grid h-8 w-full grid-cols-[56px_64px_minmax(160px,1fr)_88px_80px] content-center items-baseline gap-x-3 px-4 text-left @min-[612px]:grid-cols-[72px_56px_64px_minmax(160px,1fr)_88px_80px]";
+
+const LOAD_AHEAD = 50;
+const ROW_HEIGHT = 32;
+const SKELETON_ROWS = 3;
 
 export function RequestList(props: {
   phase: "loading" | "slow" | "empty" | "error" | "ready";
   items: CaptureSummary[];
+  hasMore: boolean;
   active: number | null;
   nowMs: number;
   focusRow: boolean;
   onChoose: (index: number) => void;
+  onNearEnd: () => void;
 }) {
   if (props.phase === "loading") {
     return <div class="min-h-0 flex-1" />;
@@ -45,17 +47,26 @@ export function RequestList(props: {
     );
   }
   if (props.phase === "empty") {
+    const command = `curl ${window.location.origin}/`;
     return (
       <div class="flex min-h-0 flex-1 flex-col gap-4 overflow-auto px-4 py-6">
-        <pre class="overflow-auto rounded-[6px] border border-border bg-surface p-4 font-mono text-[13px] leading-[20px] text-text">
-          {INSTALL}
-        </pre>
-        <p class="flex items-center gap-2 text-[14px] leading-[20px] text-text-2">
+        <p class="flex items-center gap-2 text-[14px] leading-[20px] text-text">
           <span
-            class="inline-block size-1.5 rounded-full bg-text-3 motion-safe:animate-pulse motion-reduce:animate-none"
+            class="inline-block size-1.5 shrink-0 rounded-full bg-text-3 motion-safe:animate-pulse motion-reduce:animate-none"
             aria-hidden="true"
           />
-          Waiting for the first request…
+          Oxray is running. Send a request to this app and it shows up here.
+        </p>
+        <div class="flex items-center gap-2 rounded-[6px] border border-border bg-surface py-1 pr-1 pl-4">
+          <code class="min-w-0 flex-1 truncate font-mono text-[13px] leading-[20px] text-text">
+            {command}
+          </code>
+          <CopyButton value={command} what="command" quiet={false} class="" />
+        </div>
+        <p class="text-[13px] leading-[20px] text-text-3">
+          Nothing showing up?{" "}
+          <code class="font-mono text-text-2">.layer(oxray.layer())</code> must
+          be the last layer.
         </p>
       </div>
     );
@@ -63,40 +74,79 @@ export function RequestList(props: {
   return (
     <ReadyList
       items={props.items}
+      hasMore={props.hasMore}
       active={props.active}
       nowMs={props.nowMs}
       focusRow={props.focusRow}
       onChoose={props.onChoose}
+      onNearEnd={props.onNearEnd}
     />
   );
 }
 
 function ReadyList(props: {
   items: CaptureSummary[];
+  hasMore: boolean;
   active: number | null;
   nowMs: number;
   focusRow: boolean;
   onChoose: (index: number) => void;
+  onNearEnd: () => void;
 }) {
   const parentRef = useRef<HTMLDivElement>(null);
-  const virtualizer = useRowVirtualizer(props.items.length, parentRef);
+  const virtualizer = useRowVirtualizer(
+    props.items.length + (props.hasMore ? SKELETON_ROWS : 0),
+    parentRef,
+  );
   const rows = virtualizer.getVirtualItems();
-  useEffect(() => {
-    if (!props.focusRow || props.active === null) {
+  const lastRow = rows.at(-1)?.index ?? -1;
+  const firstId = props.items[0]?.id;
+  const shownFirst = useRef(firstId);
+  // New requests land on top. When the user has scrolled, keep the rows they
+  // are reading where they were.
+  useLayoutEffect(() => {
+    const before = shownFirst.current;
+    shownFirst.current = firstId;
+    const scroller = parentRef.current;
+    if (before === undefined || before === firstId || scroller === null) {
       return;
     }
-    virtualizer.scrollToIndex(props.active, { align: "auto" });
+    if (scroller.scrollTop === 0) {
+      return;
+    }
+    const shift = props.items.findIndex((item) => item.id === before);
+    if (shift > 0) {
+      scroller.scrollTop += shift * ROW_HEIGHT;
+    }
+  }, [firstId, props.items]);
+  useEffect(() => {
+    if (props.hasMore && lastRow >= props.items.length - LOAD_AHEAD) {
+      props.onNearEnd();
+    }
+  }, [props.hasMore, props.items.length, props.onNearEnd, lastRow]);
+  const activeIndex = useRef(props.active);
+  activeIndex.current = props.active;
+  const activeKey =
+    props.active === null ? null : (props.items[props.active]?.id ?? null);
+  // Rows landing on top move the selection's index, not the selection, so
+  // only a new selected capture scrolls the list or takes focus.
+  useEffect(() => {
+    const index = activeIndex.current;
+    if (!props.focusRow || activeKey === null || index === null) {
+      return;
+    }
+    virtualizer.scrollToIndex(index, { align: "auto" });
     const node = parentRef.current?.querySelector<HTMLElement>(
-      `[data-index="${props.active}"]`,
+      `[data-index="${index}"]`,
     );
-    node?.focus();
-  }, [props.focusRow, props.active, virtualizer]);
+    node?.focus({ preventScroll: true });
+  }, [props.focusRow, activeKey, virtualizer]);
   return (
     <div class="@container flex min-h-0 flex-1 flex-col">
       <div
         class={`${rowGrid} h-7 shrink-0 border-b border-border text-[12px] leading-[16px] text-text-3`}
       >
-        <span class="hidden @min-[680px]:block">Time</span>
+        <span class="hidden @min-[612px]:block">Time</span>
         <span>Status</span>
         <span>Method</span>
         <span>Route</span>
@@ -112,7 +162,16 @@ function ReadyList(props: {
           {rows.map((row) => {
             const item = props.items[row.index];
             if (item === undefined) {
-              return null;
+              return (
+                <div
+                  key={`skeleton-${row.index}`}
+                  aria-hidden="true"
+                  class="absolute top-0 left-0 flex h-8 w-full items-center px-4"
+                  style={{ transform: `translateY(${row.start}px)` }}
+                >
+                  <div class="h-3 w-full rounded-[6px] bg-surface" />
+                </div>
+              );
             }
             const selected = props.active === row.index;
             return (
@@ -132,11 +191,18 @@ function ReadyList(props: {
                   props.onChoose(row.index);
                 }}
               >
+                {selected ? (
+                  <span
+                    aria-hidden="true"
+                    class="absolute inset-y-0 left-0 before:absolute before:inset-y-0 before:left-0 before:w-0.5 before:bg-accent"
+                  />
+                ) : null}
                 <span
-                  class="hidden truncate font-mono text-[12px] leading-[16px] text-text-3 @min-[680px]:block"
+                  class="hidden truncate font-mono text-[12px] leading-[16px] text-text-3 @min-[612px]:block"
                   title={formatAbsolute(item.started_at)}
                 >
                   {formatRelative(item.started_at, props.nowMs)}
+                  <span class="sr-only">, </span>
                 </span>
                 <span>
                   <StatusMark status={item.status} phrase={false} />
@@ -150,6 +216,7 @@ function ReadyList(props: {
                   large={false}
                 />
                 <span class="text-right font-mono text-[13px] leading-[20px] text-text tabular-nums">
+                  <span class="sr-only">, </span>
                   {formatDuration(item.duration_us)}
                 </span>
                 <Signals item={item} />
@@ -162,34 +229,32 @@ function ReadyList(props: {
   );
 }
 
-function Signals(props: { item: CaptureSummary }) {
-  const signals: Array<{
-    key: string;
-    label: string;
-    count: number | null;
-    icon: ComponentType<{ size: number; strokeWidth: number }>;
-  }> = [];
-  if (props.item.counts.queries > 0) {
+type Signal = {
+  key: string;
+  label: string;
+  count: number | null;
+  icon: ComponentType<{ size: number; strokeWidth: number }>;
+};
+
+function signalsOf(item: CaptureSummary): Signal[] {
+  const signals: Signal[] = [];
+  if (item.counts.queries > 0) {
     signals.push({
       key: "queries",
-      label: plural(props.item.counts.queries, "query", "queries"),
-      count: props.item.counts.queries,
+      label: plural(item.counts.queries, "query", "queries"),
+      count: item.counts.queries,
       icon: Database,
     });
   }
-  if (props.item.counts.outgoing > 0) {
+  if (item.counts.outgoing > 0) {
     signals.push({
       key: "outgoing",
-      label: plural(
-        props.item.counts.outgoing,
-        "outgoing call",
-        "outgoing calls",
-      ),
-      count: props.item.counts.outgoing,
+      label: plural(item.counts.outgoing, "outgoing call", "outgoing calls"),
+      count: item.counts.outgoing,
       icon: ArrowUpRight,
     });
   }
-  if (props.item.counts.redactions > 0) {
+  if (item.counts.redactions > 0) {
     signals.push({
       key: "redacted",
       label: "Redacted",
@@ -197,7 +262,7 @@ function Signals(props: { item: CaptureSummary }) {
       icon: EyeOff,
     });
   }
-  if (props.item.flags.truncated) {
+  if (item.flags.truncated) {
     signals.push({
       key: "truncated",
       label: "Truncated",
@@ -205,12 +270,18 @@ function Signals(props: { item: CaptureSummary }) {
       icon: Scissors,
     });
   }
+  return signals;
+}
+
+function Signals(props: { item: CaptureSummary }) {
+  const signals = signalsOf(props.item);
   const shown = signals.slice(0, 4);
   const extra = signals.length - shown.length;
   return (
-    <span class="flex items-center gap-1 overflow-hidden text-text-2">
+    <span class="flex items-center gap-1 self-center overflow-hidden text-text-2">
       {shown.map((signal) => {
         const Icon = signal.icon;
+        const spoken = `, ${signal.label}`;
         return (
           <span
             key={signal.key}
@@ -219,11 +290,14 @@ function Signals(props: { item: CaptureSummary }) {
           >
             <Icon size={14} strokeWidth={1.5} aria-hidden="true" />
             {signal.count === null ? null : (
-              <span class="font-mono text-[12px] leading-[16px] tabular-nums">
+              <span
+                aria-hidden="true"
+                class="font-mono text-[12px] leading-[16px] tabular-nums"
+              >
                 {signal.count}
               </span>
             )}
-            <span class="sr-only">{signal.label}</span>
+            <span class="sr-only">{spoken}</span>
           </span>
         );
       })}
