@@ -419,6 +419,13 @@ impl Redactor {
             .as_deref()
             .unwrap_or("")
             .to_ascii_lowercase();
+        // The cut is masked on the text as it arrived, before anything rewrites
+        // it, and once more on the result.
+        let text = if body.truncated {
+            mask_edge_digits(&text, prefix, redactions)
+        } else {
+            text
+        };
         let redacted = if is_json(&content_type) {
             redact_json_text(&text, prefix, self, redactions)
         } else if is_form(&content_type) {
@@ -777,20 +784,21 @@ fn merge(found: &mut Vec<Secret>, secret: Secret) {
     }
 }
 
-/// Masks the digits that touch the cut of a truncated body, whatever splits
-/// their groups: a space, a hyphen, a `+` or the escape of any of them.
+/// Masks the digits that touch the cut of a truncated body, however they are
+/// written: plain or percent-encoded, with a space, a hyphen or a `+` between
+/// groups, or the escape of one.
 fn mask_edge_digits(text: &str, path: &str, redactions: &mut Vec<Redaction>) -> String {
     let bytes = text.as_bytes();
-    let mut end = bytes.len();
     // The cut can leave half an escape.
-    if bytes.ends_with(b"%2") {
-        end -= 2;
-    } else if bytes.ends_with(b"%") {
-        end -= 1;
-    }
+    let end = bytes.len()
+        - match bytes {
+            [.., b'%'] => 1,
+            [.., b'%', hex] if hex.is_ascii_hexdigit() => 2,
+            _ => 0,
+        };
     let mut start = end;
     while start > 0 {
-        if escape_length(&bytes[..start]) == 3 {
+        if ends_with_digit_escape(&bytes[..start]) {
             start -= 3;
         } else if bytes[start - 1].is_ascii_digit()
             || matches!(bytes[start - 1], b' ' | b'-' | b'+')
@@ -800,10 +808,14 @@ fn mask_edge_digits(text: &str, path: &str, redactions: &mut Vec<Redaction>) -> 
             break;
         }
     }
-    // The mask begins at the first digit.
-    while start < end && !bytes[start].is_ascii_digit() {
-        let skipped = if bytes[start] == b'%' { 3 } else { 1 };
-        start += skipped;
+    // The mask begins at the first digit, plain or encoded.
+    while start < end {
+        match &bytes[start..end] {
+            [b'%', b'3', b'0'..=b'9', ..] => break,
+            [byte, ..] if byte.is_ascii_digit() => break,
+            [b'%', ..] => start += 3,
+            _ => start += 1,
+        }
     }
     if start >= end {
         return text.to_owned();
@@ -817,12 +829,13 @@ fn mask_edge_digits(text: &str, path: &str, redactions: &mut Vec<Redaction>) -> 
     output
 }
 
-/// 3 when `bytes` ends with the escape of a digit separator.
-fn escape_length(bytes: &[u8]) -> usize {
-    match bytes {
-        [.., b'%', b'2', b'0' | b'B' | b'b' | b'D' | b'd'] => 3,
-        _ => 0,
-    }
+/// Whether `bytes` ends with the escape of a digit or of what splits digit
+/// groups: a space, a `+` or a hyphen.
+fn ends_with_digit_escape(bytes: &[u8]) -> bool {
+    matches!(
+        bytes,
+        [.., b'%', b'2', b'0' | b'B' | b'b' | b'D' | b'd'] | [.., b'%', b'3', b'0'..=b'9']
+    )
 }
 
 /// Whether `text` has digits enough for a card number. Decoding never adds any.

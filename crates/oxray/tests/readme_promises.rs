@@ -722,3 +722,68 @@ fn urls_in_json_that_does_not_parse_are_masked() {
     }
     assert!(leaked.is_empty(), "{leaked:#?}");
 }
+
+// What a reader can get back: decoded until it stops changing, with the
+// separators of a card number removed.
+fn readable(text: &str) -> String {
+    let mut now = text.to_owned();
+    loop {
+        let next = percent_encoding::percent_decode_str(&now.replace('+', " "))
+            .decode_utf8_lossy()
+            .into_owned();
+        if next == now {
+            return now.replace([' ', '-'], "");
+        }
+        now = next;
+    }
+}
+
+// The limit can cut a body at any byte: inside an escape, inside an encoded
+// digit, or after a separator. Wherever it falls, the card stays hidden.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(400))]
+
+    #[test]
+    fn a_card_cut_anywhere_stays_hidden(
+        encoded in proptest::collection::vec(any::<bool>(), 16),
+        separators in proptest::collection::vec(
+            proptest::sample::select(&["", "+", "%20", "-", "%2D", "%2d", "%2B"][..]),
+            3,
+        ),
+        after_another in any::<bool>(),
+        context in 0_usize..3,
+    ) {
+        let card = "5555555555554444";
+        let written: String = card
+            .char_indices()
+            .map(|(index, digit)| {
+                let separator = if index > 0 && index % 4 == 0 {
+                    separators[index / 4 - 1]
+                } else {
+                    ""
+                };
+                if encoded[index] {
+                    format!("{separator}%3{digit}")
+                } else {
+                    format!("{separator}{digit}")
+                }
+            })
+            .collect();
+        let earlier = if after_another { "4242424242424242+x+" } else { "" };
+        let (content_type, head) = [
+            ("application/x-www-form-urlencoded", "n="),
+            ("text/plain", "see https://h.example.com/p?n="),
+            ("application/json", "{\"u\":\"https://h.example.com/p?n="),
+        ][context];
+        let head = format!("{head}{earlier}");
+        let whole = format!("{head}{written}");
+        for cut in head.len() + 1..=whole.len() {
+            let out = redacted_body(Some(content_type), &whole[..cut], true);
+            prop_assert!(
+                !readable(&out).contains(&card[..12]),
+                "{} -> {out}",
+                &whole[..cut]
+            );
+        }
+    }
+}
