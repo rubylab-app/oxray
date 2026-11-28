@@ -78,7 +78,7 @@ let http = reqwest_middleware::ClientBuilder::new(reqwest::Client::new())
     .build();
 ```
 
-Calls made with any other client are not recorded. The middleware attaches a call to the request that is active on that task, including a task spawned from the request.
+Calls made with any other client are not recorded. The middleware attaches a call to the request that is active on that task. A spawned task keeps that link only if it carries the request's span, as in `tokio::spawn(work.instrument(tracing::Span::current()))`.
 
 ## Dev and Disabled
 
@@ -102,7 +102,7 @@ Anything else is 403 with a plain-text reason. A tunnel or a proxy in front of t
 
 ## The mount
 
-The default mount is `/_oxray`. Change it with `.mount("/debug/oxray")`. The path has to start with `/`, and it cannot be `/` or end with `/`. `build()` returns `Error::MountPath` otherwise.
+The default mount is `/_oxray`. Change it with `.mount("/debug/oxray")`. The path has to start with `/`, it cannot be `/` or end with `/`, and it cannot use route syntax such as `{id}` or `*rest`. `build()` returns `Error::MountPath` otherwise.
 
 Open `http://127.0.0.1:<port>/_oxray/` while the app is running. A direct link to one capture is `/_oxray/r/{id}`. The page reads `<meta name="oxray-mount">` from the HTML Oxray serves, so the same build works at another mount.
 
@@ -127,8 +127,8 @@ One capture is one request:
 
 - Method, concrete path, and the Axum route template when `MatchedPath` is set. A request that matched no route keeps the concrete path.
 - Status and duration. A handler that panics before writing a response can leave status empty. 0.1 does not record a panic location.
-- Request and response headers, query string, and bodies. Each body is kept up to `body_limit` (64 KiB). Past that, the capture is marked truncated.
-- Tracing events emitted while the `oxray.request` span is active: level, target, message, and fields.
+- Request and response headers, query string, and bodies. Each body is kept up to `body_limit` (64 KiB). Past that, the capture is marked truncated, and a character cut in half is dropped.
+- Tracing events at `DEBUG` and above emitted while the `oxray.request` span is active: level, target, message, and fields. Events from the `hyper`, `h2`, `tokio`, `tower`, `rustls`, and `reqwest` targets are left out.
 - sqlx queries from `sqlx::query` events: the statement and the duration. They are listed one by one. The default fingerprint treats three identical statements as N+1 (`.n_plus_one_threshold`), but 0.1 does not group them in the UI.
 - Outgoing HTTP from `reqwest_middleware()`, when that feature is on: method, URL, status, duration, headers, and bodies.
 
@@ -140,9 +140,13 @@ If the store or the redactor fails, Oxray discards that capture, logs one warnin
 
 Redaction runs before the capture is stored. The stored bytes are what the UI and `GET /api/captures/{id}` return.
 
-By default, header values are replaced with `[redacted]` for `authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, and `x-auth-token`. JSON object keys are redacted when they normalize to `pin`, `cvv`, `cvc`, `cvv2`, `otp`, or `pan`, or when the normalized key contains `password`, `passwd`, `secret`, `token`, `apikey`, `privatekey`, `cardnumber`, or `authorization`. A PAN that passes Luhn, including one written with spaces or hyphens, and a valid 18-digit CLABE, are masked as `••••` plus the last four digits wherever they appear in text Oxray stores: bodies, paths, query strings, headers, log fields, SQL, and outgoing URLs. `.redact_headers` and `.redact_keys` add names. They do not remove the defaults.
+By default, header values are replaced with `[redacted]` for `authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, and `x-auth-token`. JSON object keys are redacted when they normalize to `pin`, `cvv`, `cvc`, `cvv2`, `otp`, or `pan`, or when the normalized key contains `password`, `passwd`, `secret`, `token`, `apikey`, `privatekey`, `cardnumber`, or `authorization`. A body that starts like JSON is treated as JSON whatever its content type says. The same names apply to query strings, form bodies, and the query and fragment of a URL quoted in an outgoing call, an error, a log, or a header. A user name and password written in such a URL are masked too.
+
+A PAN that passes Luhn, including one written with spaces or hyphens, and a valid 18-digit CLABE, are masked as `••••` plus the last four digits wherever they appear in text Oxray stores: bodies, paths, query strings, headers, JSON keys, log fields, SQL, and outgoing URLs, also when a URL, a path, or a form encodes them. `.redact_headers` and `.redact_keys` add names. They do not remove the defaults.
 
 The UI shows the masked text and a `redacted` chip. The clear value is not kept beside it.
+
+Redaction recognizes names and number patterns, so it cannot find every secret. It misses a secret under a name it does not know, anything but card numbers inside a JSON document that arrives as a string, XML elements, and a card number with more digits glued after it. Check a capture before you paste it anywhere.
 
 ## Demo
 
