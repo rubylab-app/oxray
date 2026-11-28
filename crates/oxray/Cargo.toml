@@ -11,6 +11,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[package.metadata.docs.rs]
+features = ["reqwest"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lints]
 workspace = true
 

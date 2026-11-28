@@ -1,6 +1,7 @@
 //! Request inspector for Axum applications.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod api;
 mod capture;
