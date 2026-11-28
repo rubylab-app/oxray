@@ -126,25 +126,73 @@ fn seed(root: &Path, mut args: impl Iterator<Item = String>) -> Result<()> {
     cargo(root, &["run", "-p", "demo", "--", "seed", "--url", &url])
 }
 
+const BENCH_ROUNDS: usize = 5;
+// The name of each case, and whether it runs with `OXRAY=off`.
+const BENCH_CASES: [(&str, bool); 4] = [
+    ("baseline", false),
+    ("disabled", true),
+    ("dev", false),
+    ("dev_sql", false),
+];
+
+#[derive(Clone, Copy)]
+struct Figures {
+    median: u128,
+    p99: u128,
+}
+
 fn bench(root: &Path) -> Result<()> {
-    let baseline = bench_case(root, "baseline", false)?;
-    let disabled = bench_case(root, "disabled", true)?;
-    let dev = bench_case(root, "dev", false)?;
-    writeln_stdout(&format!("baseline_ns {baseline}"))?;
-    writeln_stdout(&format!("disabled_ns {disabled}"))?;
-    writeln_stdout(&format!("dev_ns {dev}"))?;
-    writeln_stdout(&format!(
-        "M-001 disabled_overhead_ns {}",
-        disabled.saturating_sub(baseline)
-    ))?;
-    writeln_stdout(&format!(
-        "M-002 dev_overhead_ns {}",
-        dev.saturating_sub(baseline)
-    ))?;
+    let mut rounds: [Vec<Figures>; 4] = Default::default();
+    // The cases alternate, so that whatever else the machine does reaches all of them.
+    for _ in 0..BENCH_ROUNDS {
+        for ((case, disabled), results) in BENCH_CASES.into_iter().zip(&mut rounds) {
+            results.push(bench_case(root, case, disabled)?);
+        }
+    }
+    let summary = rounds.map(|results| Figures {
+        median: middle(results.iter().map(|figures| figures.median).collect()),
+        p99: middle(results.iter().map(|figures| figures.p99).collect()),
+    });
+    for ((case, _), figures) in BENCH_CASES.into_iter().zip(summary) {
+        writeln_stdout(&format!("{case}_ns {}", figures.median))?;
+        writeln_stdout(&format!("{case}_p99_ns {}", figures.p99))?;
+    }
+    let [baseline, disabled, dev, dev_sql] = summary;
+    for (label, case, base) in [
+        ("M-001 disabled_overhead", disabled, baseline),
+        ("M-002 dev_overhead", dev, baseline),
+        ("five_queries", dev_sql, dev),
+    ] {
+        writeln_stdout(&format!(
+            "{label}_ns {}",
+            overhead(case.median, base.median)
+        ))?;
+        writeln_stdout(&format!("{label}_p99_ns {}", overhead(case.p99, base.p99)))?;
+    }
     Ok(())
 }
 
-fn bench_case(root: &Path, case: &str, disabled: bool) -> Result<u128> {
+fn middle(mut values: Vec<u128>) -> u128 {
+    values.sort_unstable();
+    values[values.len() / 2]
+}
+
+// Signed: a case that comes out faster than its base is noise worth seeing.
+fn overhead(case: u128, base: u128) -> i128 {
+    i128::try_from(case).unwrap_or(i128::MAX) - i128::try_from(base).unwrap_or(i128::MAX)
+}
+
+fn figure(printed: &str, name: &str) -> Result<u128> {
+    printed
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+        .with_context(|| format!("bench did not print {name}"))?
+        .trim()
+        .parse()
+        .with_context(|| name.to_owned())
+}
+
+fn bench_case(root: &Path, case: &str, disabled: bool) -> Result<Figures> {
     let mut command = Command::new("cargo");
     command
         .args([
@@ -172,13 +220,10 @@ fn bench_case(root: &Path, case: &str, disabled: bool) -> Result<u128> {
             String::from_utf8_lossy(&result.stderr)
         );
     }
-    stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("median_ns "))
-        .context("bench did not print median_ns")?
-        .trim()
-        .parse()
-        .context("median_ns")
+    Ok(Figures {
+        median: figure(&stdout, "median_ns")?,
+        p99: figure(&stdout, "p99_ns")?,
+    })
 }
 
 fn workspace_root() -> Result<PathBuf> {
@@ -924,7 +969,26 @@ fn writeln_stdout(message: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::skips_visual;
+    use super::{figure, middle, overhead, skips_visual};
+
+    #[test]
+    fn the_middle_round_ignores_one_cold_outlier() {
+        assert_eq!(middle(vec![1_459, 625, 584, 666, 625]), 625);
+    }
+
+    #[test]
+    fn overhead_keeps_its_sign() {
+        assert_eq!(overhead(18_500, 625), 17_875);
+        assert_eq!(overhead(900, 1_000), -100);
+    }
+
+    #[test]
+    fn a_missing_figure_is_an_error() {
+        let printed = "median_ns 625\np99_ns 792\n";
+        assert_eq!(figure(printed, "median_ns").unwrap(), 625);
+        assert_eq!(figure(printed, "p99_ns").unwrap(), 792);
+        assert!(figure(printed, "max_ns").is_err());
+    }
 
     #[test]
     fn visual_checks_run_unless_the_macos_job_opts_out() {
