@@ -1,6 +1,6 @@
 [package]
 name = "oxray"
-version = "0.1.4"
+version = "0.1.5"
 description = "Request inspector for Axum applications."
 repository = "https://github.com/rubylab-app/oxray"
 readme = "../../README.md"
