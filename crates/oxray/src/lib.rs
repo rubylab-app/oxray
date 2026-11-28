@@ -1,6 +1,70 @@
 //! Request inspector for Axum applications.
+//!
+//! Oxray is process-local. For each request it keeps the exchange (method, route,
+//! status, duration, headers, query string and bodies), the tracing events inside
+//! that request, the sqlx queries, and the outgoing calls made with its reqwest
+//! middleware. It serves them as a UI and a JSON API under a mount path of your
+//! app. Sensitive values are redacted before a capture is stored.
+//!
+//! # Mount it
+//!
+//! Build one [`Oxray`] handle and use it in three places: the tracing subscriber,
+//! the router and the tower layer.
+//!
+//! ```rust,no_run
+//! use std::net::SocketAddr;
+//!
+//! use axum::Router;
+//! use axum::routing::get;
+//! use tracing_subscriber::prelude::*;
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let oxray = oxray::Oxray::builder().build()?;
+//!     tracing_subscriber::registry()
+//!         .with(oxray.tracing_layer())
+//!         .try_init()?;
+//!     let app = Router::new()
+//!         .route("/", get(|| async { "ok" }))
+//!         .merge(oxray.router())
+//!         .layer(oxray.layer());
+//!     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
+//!     axum::serve(
+//!         listener,
+//!         app.into_make_service_with_connect_info::<SocketAddr>(),
+//!     )
+//!     .await?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! Then open `http://127.0.0.1:3000/_oxray/`.
+//! `into_make_service_with_connect_info::<SocketAddr>()` is required: without
+//! `ConnectInfo`, Dev mode answers 403.
+//!
+//! An app that also logs to the terminal adds its `fmt` layer next to
+//! [`Oxray::tracing_layer`] and gives it a filter of its own, so that the filter
+//! does not hide the events Oxray reads. The README shows that setup.
+//!
+//! # Modes
+//!
+//! [`OxrayBuilder::build`] picks the [`Mode`]. You do not pass it in.
+//!
+//! - `Dev`: a debug build, unless `OXRAY=off`. The mount serves the UI and the
+//!   API, and requests outside it are recorded. The mount only answers requests
+//!   from the same machine that use a local `Host` and carry no proxy headers.
+//! - `Disabled`: a release build, or `OXRAY=off` in any build. The mount answers
+//!   404 and nothing is stored.
+//!
+//! # Feature flags
+//!
+//! No feature is on by default.
+//!
+//! - `reqwest`: adds `Oxray::reqwest_middleware`, which records the outgoing calls
+//!   made through a `reqwest_middleware` client.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod api;
 mod capture;

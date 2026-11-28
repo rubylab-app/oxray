@@ -65,10 +65,35 @@ fn asset(path: &str, bytes: &[u8]) -> Response {
         [
             (header::CONTENT_TYPE, content_type(path)),
             (header::CONTENT_SECURITY_POLICY, CSP),
+            (header::CACHE_CONTROL, cache_policy(path)),
         ],
         bytes.to_vec(),
     )
         .into_response()
+}
+
+fn cache_policy(path: &str) -> &'static str {
+    if is_hashed(path) {
+        "max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
+}
+
+// Vite names a bundled file `name-HASH.ext`, with an 8 character base64url
+// hash. Files copied from `ui/public` keep their name.
+fn is_hashed(path: &str) -> bool {
+    let Some((stem, _)) = path.rsplit_once('.') else {
+        return false;
+    };
+    let Some(dash) = stem.len().checked_sub(9) else {
+        return false;
+    };
+    let tail = &stem.as_bytes()[dash..];
+    tail.first() == Some(&b'-')
+        && tail
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 fn content_type(path: &str) -> &'static str {
@@ -86,4 +111,19 @@ fn escape_attr(value: &str) -> String {
         .replace('&', "&amp;")
         .replace('"', "&quot;")
         .replace('<', "&lt;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_files_copied_from_public_have_no_hash() {
+        let mut unhashed: Vec<_> = Assets::iter()
+            .filter(|path| path.starts_with("assets/") && !is_hashed(path))
+            .collect();
+        unhashed.sort();
+        assert_eq!(unhashed, ["assets/favicon.svg", "assets/theme-init.js"]);
+        assert_eq!(Assets::iter().filter(|path| is_hashed(path)).count(), 4);
+    }
 }
