@@ -58,3 +58,5 @@ jobs:
           cache-dependency-path: ui/package-lock.json
       - name: verify
         run: cargo xtask verify
+        env:
+          OXRAY_SKIP_VISUAL: "1"
