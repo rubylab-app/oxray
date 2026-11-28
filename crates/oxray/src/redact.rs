@@ -289,7 +289,7 @@ impl Redactor {
         let mut output = String::new();
         let mut copied = 0;
         let mut searched = 0;
-        while let Some(separator) = scheme_separator(text, searched) {
+        while let Some((separator, length)) = scheme_separator(text, searched) {
             let start = text[copied..separator]
                 .rfind(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '.' | '-')))
                 .map_or(copied, |before| {
@@ -299,7 +299,7 @@ impl Redactor {
             let end = url_end(text, separator);
             // Punctuation that closes the sentence around the URL is not part of it.
             let trimmed = text[start..end].trim_end_matches(['.', ',', ';', ':', ')', ']', '}']);
-            let stop = (start + trimmed.len()).max(separator + 3);
+            let stop = (start + trimmed.len()).max(separator + length);
             output.push_str(&text[copied..start]);
             let url = &text[start..stop];
             output.push_str(&self.redact_url(url, path, depth + 1, redactions));
@@ -331,8 +331,8 @@ impl Redactor {
             None => (rest, None),
         };
         let mut base = base.to_owned();
-        if let Some(scheme) = base.find("://") {
-            let authority = scheme + 3;
+        let authority = scheme_separator(&base, 0).map(|(at, length)| at + length);
+        if let Some(authority) = authority {
             let end = base[authority..]
                 .find('/')
                 .map_or(base.len(), |length| authority + length);
@@ -344,7 +344,7 @@ impl Redactor {
                 });
             }
         }
-        let from = base.find("://").map_or(0, |scheme| scheme + 3);
+        let from = authority.unwrap_or(0);
         let mut output = base[..from].to_owned();
         output.push_str(&mask_decoded(&base[from..], path, redactions));
         if let Some(query) = query {
@@ -557,7 +557,8 @@ fn tolerant_json(
             .map(|c| c.len_utf8())
             .unwrap_or(1);
     }
-    mask_secrets(&output, prefix, redactions)
+    // The strings it copied get the same rule as the strings of JSON that parses.
+    redactor.redact_text(&output, prefix, redactions)
 }
 
 // Every quote that an even number of backslashes precedes, in order.
@@ -937,14 +938,19 @@ fn mask_every_reading(raw: &str, path: &str, redactions: &mut Vec<Redaction>) ->
     mask_secrets(&apart, path, redactions).replace(KEPT_PLUS, " ")
 }
 
-/// The next `://` at or after `from`. It looks for the colon first, which is
-/// much faster on long text without URLs.
-fn scheme_separator(text: &str, from: usize) -> Option<usize> {
+/// Where the next `://` at or after `from` is, and how long it is: JSON can
+/// escape its slashes, as PHP does. It looks for the colon first, which is much
+/// faster on long text without URLs.
+fn scheme_separator(text: &str, from: usize) -> Option<(usize, usize)> {
     let mut from = from;
     loop {
         let colon = from + text.get(from..)?.find(':')?;
-        if text[colon + 1..].starts_with("//") {
-            return Some(colon);
+        let after = &text[colon + 1..];
+        if after.starts_with("//") {
+            return Some((colon, 3));
+        }
+        if after.starts_with("\\/\\/") {
+            return Some((colon, 5));
         }
         from = colon + 1;
     }

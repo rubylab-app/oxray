@@ -545,7 +545,7 @@ proptest! {
 
     #[test]
     fn the_redactor_never_panics(
-        text in "([\\\\\"{}\\[\\]:,=&%+ /?#@.\\-0-9a-zé€𝄞\n]|://|%3A|%2|\\{\"){0,60}",
+        text in "([\\\\\"{}\\[\\]:,=&%+ /?#@.\\-0-9a-zé€𝄞\n]|://|:\\\\/\\\\/|%3A|%2|\\{\"){0,60}",
         kind in 0_usize..4,
         truncated in any::<bool>(),
     ) {
@@ -671,6 +671,52 @@ fn a_card_cut_by_the_limit_is_masked_in_forms_too() {
     ] {
         let out = redacted_body(Some(content_type), text, true);
         if digits(&out.replace("%20", " ").replace("%2D", "-")).contains("5555555555") {
+            leaked.push(format!("{text} -> {out}"));
+        }
+    }
+    assert!(leaked.is_empty(), "{leaked:#?}");
+}
+
+// JSON that does not parse, such as a body cut by the limit, lines of JSON or a
+// log that starts with a bracket, goes through the tolerant scanner. The URLs
+// in it get the same rule, also with the slashes escaped as PHP writes them.
+#[test]
+fn urls_in_json_that_does_not_parse_are_masked() {
+    let mut leaked = Vec::new();
+    for (content_type, text, truncated, secret) in [
+        (
+            "application/json",
+            r#"{"callback":"https://h.example.com/cb?token=cut-synthetic&n=1","rest":"x"#,
+            true,
+            "cut-synthetic",
+        ),
+        (
+            "text/plain",
+            "[worker] calling https://h.example.com/p?api_key=bracket-synthetic now",
+            false,
+            "bracket-synthetic",
+        ),
+        (
+            "application/json",
+            r#"{"url":"https:\/\/h.example.com\/cb?access_token=escaped-synthetic","a":1"#,
+            true,
+            "escaped-synthetic",
+        ),
+        (
+            "application/x-ndjson+json",
+            "{\"a\":1}\n{\"u\":\"https://ana:lines-synthetic@h.example.com/\"}",
+            false,
+            "lines-synthetic",
+        ),
+        (
+            "application/json",
+            r#"{"url":"https:\/\/ana:both-synthetic@h.example.com\/","a":1"#,
+            true,
+            "both-synthetic",
+        ),
+    ] {
+        let out = redacted_body(Some(content_type), text, truncated);
+        if out.contains(secret) {
             leaked.push(format!("{text} -> {out}"));
         }
     }
