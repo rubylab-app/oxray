@@ -150,7 +150,7 @@ async fn list(State(oxray): State<Oxray>, Query(query): Query<ListQuery>) -> Res
 
 async fn detail(State(oxray): State<Oxray>, Path(id): Path<String>) -> Response {
     match oxray.inner.store.get(&id) {
-        Some(capture) => Json(capture).into_response(),
+        Some(capture) => Json(&*capture).into_response(),
         None => (
             StatusCode::NOT_FOUND,
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],

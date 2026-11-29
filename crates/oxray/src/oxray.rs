@@ -158,7 +158,7 @@ impl Oxray {
         if self.inner.mode == Mode::Disabled {
             return None;
         }
-        self.inner.store.get(id)
+        self.inner.store.get(id).map(Arc::unwrap_or_clone)
     }
 
     /// The newest stored capture (the greatest id), or None.
@@ -170,7 +170,7 @@ impl Oxray {
         if self.inner.mode == Mode::Disabled {
             return None;
         }
-        self.inner.store.latest()
+        self.inner.store.latest().map(Arc::unwrap_or_clone)
     }
 
     pub(crate) fn store_capture(&self, mut capture: Capture) {
