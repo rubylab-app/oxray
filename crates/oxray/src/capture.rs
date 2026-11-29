@@ -320,3 +320,16 @@ impl Capture {
 fn u64_len<T>(items: &[T]) -> u64 {
     u64::try_from(items.len()).unwrap_or(u64::MAX)
 }
+
+/// The text of a body. A body cut at the limit can end inside a character, and
+/// that partial character is dropped.
+pub(crate) fn utf8_text(bytes: &[u8], cut: bool) -> Option<&str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        // No error length means the input ended in the middle of a character.
+        Err(error) if cut && error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    }
+}

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::capture::{
     BodyCapture, BodyEncoding, ErrorEntry, ErrorKind, Header, LogEntry, Message, NPlusOne,
-    OutgoingCall, QueryEntry,
+    OutgoingCall, QueryEntry, utf8_text,
 };
 const MAX_LOGS: usize = 500;
 const MAX_QUERIES: usize = 500;
@@ -383,17 +383,18 @@ fn text_body(
 ) -> BodyCapture {
     let captured = bytes.len().min(limit);
     let slice = &bytes[..captured];
-    match String::from_utf8(slice.to_vec()) {
-        Ok(text) => BodyCapture {
+    let cut = truncated || captured < bytes.len();
+    match utf8_text(slice, cut) {
+        Some(text) => BodyCapture {
             content_type: content_type.clone(),
             size_bytes: u64::try_from(bytes.len()).ok(),
             captured_bytes: u64::try_from(captured).unwrap_or(u64::MAX),
             encoding: BodyEncoding::Utf8,
-            text: Some(text),
-            truncated: truncated || captured < bytes.len(),
+            text: Some(text.to_owned()),
+            truncated: cut,
             omitted_reason: None,
         },
-        Err(_) => BodyCapture {
+        None => BodyCapture {
             content_type,
             size_bytes: u64::try_from(bytes.len()).ok(),
             captured_bytes: u64::try_from(captured).unwrap_or(u64::MAX),

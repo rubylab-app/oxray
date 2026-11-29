@@ -43,8 +43,11 @@ pub enum Error {
     /// `max_bytes` was zero.
     #[error("max_bytes must be greater than zero")]
     MaxBytesZero,
-    /// `mount` did not start with `/`, was `/`, or ended with `/`.
-    #[error("mount path must start with / and must not be / or end with /")]
+    /// `mount` did not start with `/`, was `/`, ended with `/`, or used route
+    /// syntax such as `{id}` or `*rest`.
+    #[error(
+        "mount path must start with /, must not be / or end with /, and must not use route syntax"
+    )]
     MountPath,
 }
 
@@ -365,7 +368,12 @@ impl Oxray {
 }
 
 fn valid_mount(mount: &str) -> bool {
-    mount.starts_with('/') && mount.len() > 1 && !mount.ends_with('/')
+    // Axum reads these as route syntax, and nesting such a path panics.
+    let route_syntax = mount.contains(['{', '}'])
+        || mount
+            .split('/')
+            .any(|segment| segment.starts_with([':', '*']));
+    mount.starts_with('/') && mount.len() > 1 && !mount.ends_with('/') && !route_syntax
 }
 
 pub(crate) fn resolve_mode(oxray_env: Option<&str>) -> Mode {
