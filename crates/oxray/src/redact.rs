@@ -1,6 +1,13 @@
 //! Redacts a capture before it is stored.
+//!
+//! It runs on the thread of the request, and most of what it reads has nothing
+//! to hide, so it avoids paying memory for that. In every pass that returns a
+//! `Cow`, a borrowed result is the whole input, unchanged: callers keep what
+//! they had. An [`At`] pointer is only written out when something is recorded.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write as _;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Map, Value};
@@ -82,164 +89,175 @@ impl Redactor {
     /// Redacts `capture` in place and records each hit.
     pub fn apply(&self, capture: &mut Capture) {
         let mut redactions = Vec::new();
-        let path = mask_decoded(&capture.path, "/path", &mut redactions);
-        capture.path = mask_secrets(&path, "/path", &mut redactions);
-        capture.query = self.redact_pairs(&capture.query, "/request/query", 0, &mut redactions);
+        let top = At::Top;
+        let path = top.key("path");
+        rewrite(&mut capture.path, |text| {
+            then(mask_decoded(text, path, &mut redactions), |text| {
+                mask_secrets(text, path, &mut redactions)
+            })
+        });
+        let request = top.key("request");
+        rewrite(&mut capture.query, |text| {
+            self.redact_pairs(text, request.key("query"), 0, &mut redactions)
+        });
         self.redact_headers(
             &mut capture.request.headers,
-            "/request/headers",
+            request.key("headers"),
             &mut redactions,
         );
-        self.redact_body(&mut capture.request.body, "/request/body", &mut redactions);
+        self.redact_body(
+            &mut capture.request.body,
+            request.key("body"),
+            &mut redactions,
+        );
         if let Some(response) = capture.response.as_mut() {
-            self.redact_message(response, "/response", &mut redactions);
+            self.redact_message(response, top.key("response"), &mut redactions);
         }
+        let logs = top.key("logs");
         for (index, log) in capture.logs.iter_mut().enumerate() {
-            let path = format!("/logs/{index}/message");
-            log.message = self.redact_text(&log.message, &path, &mut redactions);
-            let fields = format!("/logs/{index}/fields");
-            self.redact_object(&mut log.fields, &fields, &mut redactions);
+            let entry = logs.index(index);
+            rewrite(&mut log.message, |text| {
+                self.redact_text(text, entry.key("message"), &mut redactions)
+            });
+            self.redact_object(&mut log.fields, entry.key("fields"), &mut redactions);
         }
+        let queries = top.key("queries");
         for (index, query) in capture.queries.iter_mut().enumerate() {
-            query.sql = mask_secrets(
-                &query.sql,
-                &format!("/queries/{index}/sql"),
-                &mut redactions,
-            );
+            let entry = queries.index(index);
+            mask_field(&mut query.sql, entry.key("sql"), &mut redactions);
         }
+        let outgoing = top.key("outgoing");
         for (index, call) in capture.outgoing.iter_mut().enumerate() {
-            self.redact_outgoing(call, index, &mut redactions);
+            self.redact_outgoing(call, outgoing.index(index), &mut redactions);
         }
+        let errors = top.key("errors");
         for (index, error) in capture.errors.iter_mut().enumerate() {
-            self.redact_error(error, index, &mut redactions);
+            self.redact_error(error, errors.index(index), &mut redactions);
         }
+        let groups = top.key("n_plus_one");
         for (index, group) in capture.n_plus_one.iter_mut().enumerate() {
-            let prefix = format!("/n_plus_one/{index}");
-            group.sql = mask_secrets(&group.sql, &format!("{prefix}/sql"), &mut redactions);
-            group.fingerprint = mask_secrets(
-                &group.fingerprint,
-                &format!("{prefix}/fingerprint"),
+            let entry = groups.index(index);
+            mask_field(&mut group.sql, entry.key("sql"), &mut redactions);
+            mask_field(
+                &mut group.fingerprint,
+                entry.key("fingerprint"),
                 &mut redactions,
             );
         }
         capture.redactions = redactions;
     }
 
-    fn redact_message(&self, message: &mut Message, prefix: &str, redactions: &mut Vec<Redaction>) {
-        self.redact_headers(
-            &mut message.headers,
-            &format!("{prefix}/headers"),
-            redactions,
-        );
-        self.redact_body(&mut message.body, &format!("{prefix}/body"), redactions);
+    fn redact_message(&self, message: &mut Message, at: At<'_>, redactions: &mut Vec<Redaction>) {
+        self.redact_headers(&mut message.headers, at.key("headers"), redactions);
+        self.redact_body(&mut message.body, at.key("body"), redactions);
     }
 
     fn redact_outgoing(
         &self,
         call: &mut OutgoingCall,
-        index: usize,
+        at: At<'_>,
         redactions: &mut Vec<Redaction>,
     ) {
-        let prefix = format!("/outgoing/{index}");
-        call.url = self.redact_text(&call.url, &format!("{prefix}/url"), redactions);
-        self.redact_message(&mut call.request, &format!("{prefix}/request"), redactions);
+        rewrite(&mut call.url, |text| {
+            self.redact_text(text, at.key("url"), redactions)
+        });
+        self.redact_message(&mut call.request, at.key("request"), redactions);
         if let Some(response) = call.response.as_mut() {
-            self.redact_message(response, &format!("{prefix}/response"), redactions);
+            self.redact_message(response, at.key("response"), redactions);
         }
         if let Some(error) = call.error.as_mut() {
-            *error = self.redact_text(error, &format!("{prefix}/error"), redactions);
+            rewrite(error, |text| {
+                self.redact_text(text, at.key("error"), redactions)
+            });
         }
     }
 
-    fn redact_error(&self, error: &mut ErrorEntry, index: usize, redactions: &mut Vec<Redaction>) {
-        let prefix = format!("/errors/{index}");
-        error.message = self.redact_text(&error.message, &format!("{prefix}/message"), redactions);
+    fn redact_error(&self, error: &mut ErrorEntry, at: At<'_>, redactions: &mut Vec<Redaction>) {
+        rewrite(&mut error.message, |text| {
+            self.redact_text(text, at.key("message"), redactions)
+        });
         if let Some(target) = error.target.as_mut() {
-            *target = mask_secrets(target, &format!("{prefix}/target"), redactions);
+            mask_field(target, at.key("target"), redactions);
         }
         if let Some(location) = error.location.as_mut() {
-            *location = mask_secrets(location, &format!("{prefix}/location"), redactions);
+            mask_field(location, at.key("location"), redactions);
         }
-        for (frame_index, frame) in error.backtrace.iter_mut().enumerate() {
-            let frame_prefix = format!("{prefix}/backtrace/{frame_index}");
-            frame.function = mask_secrets(
-                &frame.function,
-                &format!("{frame_prefix}/function"),
-                redactions,
-            );
+        let backtrace = at.key("backtrace");
+        for (index, frame) in error.backtrace.iter_mut().enumerate() {
+            let entry = backtrace.index(index);
+            mask_field(&mut frame.function, entry.key("function"), redactions);
             if let Some(file) = frame.file.as_mut() {
-                *file = mask_secrets(file, &format!("{frame_prefix}/file"), redactions);
+                mask_field(file, entry.key("file"), redactions);
             }
         }
     }
 
-    fn redact_headers(
-        &self,
-        headers: &mut [Header],
-        prefix: &str,
-        redactions: &mut Vec<Redaction>,
-    ) {
+    fn redact_headers(&self, headers: &mut [Header], at: At<'_>, redactions: &mut Vec<Redaction>) {
         for header in headers.iter_mut() {
-            let name = header.name.to_ascii_lowercase();
-            let path = format!("{prefix}/{}", escape_pointer(&name));
-            if self.headers.contains(&name) {
+            let name = ascii_lowercase(&header.name);
+            let at = at.key(&name);
+            if self.headers.contains(name.as_ref()) {
                 header.value = MASKED.to_owned();
-                redactions.push(Redaction {
-                    path,
-                    rule: "sensitive_header".to_owned(),
-                });
+                record(at, "sensitive_header", redactions);
             } else {
-                header.value = self.redact_text(&header.value, &path, redactions);
+                rewrite(&mut header.value, |text| {
+                    self.redact_text(text, at, redactions)
+                });
             }
         }
     }
 
     /// A query string or a form body. A pair is rewritten only when something
     /// in it is masked, so the rest stays as it arrived.
-    fn redact_pairs(
+    fn redact_pairs<'a>(
         &self,
-        text: &str,
-        prefix: &str,
+        text: &'a str,
+        at: At<'_>,
         depth: u8,
         redactions: &mut Vec<Redaction>,
-    ) -> String {
-        text.split('&')
-            .filter(|pair| !pair.is_empty())
-            .map(|pair| self.redact_pair(pair, prefix, depth, redactions))
-            .collect::<Vec<_>>()
-            .join("&")
+    ) -> Cow<'a, str> {
+        let mut output = String::with_capacity(text.len());
+        for (index, pair) in text.split('&').filter(|pair| !pair.is_empty()).enumerate() {
+            if index > 0 {
+                output.push('&');
+            }
+            output.push_str(&self.redact_pair(pair, at, depth, redactions));
+        }
+        if output == text {
+            Cow::Borrowed(text)
+        } else {
+            Cow::Owned(output)
+        }
     }
 
-    fn redact_pair(
+    fn redact_pair<'a>(
         &self,
-        pair: &str,
-        prefix: &str,
+        pair: &'a str,
+        at: At<'_>,
         depth: u8,
         redactions: &mut Vec<Redaction>,
-    ) -> String {
+    ) -> Cow<'a, str> {
         let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
         if self.has_nothing_to_mask(pair, raw_key, raw_value) {
-            return pair.to_owned();
+            return Cow::Borrowed(pair);
         }
         let key = form_decode(raw_key);
         let value = form_decode(raw_value);
         let mut hits = Vec::new();
-        let read = mask_every_reading(raw_key, prefix, &mut hits);
-        let shown_key = mask_secrets(&read, prefix, &mut hits);
-        record_under(&shown_key, prefix, hits, redactions);
-        let path = format!("{prefix}/{}", escape_pointer(&shown_key));
-        let shown_value = if self.sensitive_key(&normalize_key(&key)) {
-            redactions.push(Redaction {
-                path,
-                rule: "sensitive_key".to_owned(),
-            });
+        let read = mask_every_reading(raw_key, at, &mut hits);
+        let shown_key = mask_secrets(&read, at, &mut hits);
+        record_under(&shown_key, at, hits, redactions);
+        let under = at.key(&shown_key);
+        let shown_value = if self.sensitive_key(&key) {
+            record(under, "sensitive_key", redactions);
             MASKED.to_owned()
         } else {
-            let read = mask_every_reading(raw_value, &path, redactions);
-            self.redact_nested(&read, &path, depth, redactions)
+            let read = mask_every_reading(raw_value, under, redactions);
+            self.redact_nested(&read, under, depth, redactions)
+                .into_owned()
         };
-        if shown_key == key && shown_value == value {
-            return pair.to_owned();
+        if shown_key == key.as_str() && shown_value == value {
+            return Cow::Borrowed(pair);
         }
         let encoded = |raw: &str, was: &str, now: &str| {
             if was == now {
@@ -248,11 +266,11 @@ impl Redactor {
                 utf8_percent_encode(now, FORM_SET).to_string()
             }
         };
-        format!(
+        Cow::Owned(format!(
             "{}={}",
             encoded(raw_key, &key, &shown_key),
             encoded(raw_value, &value, &shown_value)
-        )
+        ))
     }
 
     /// Most pairs: too few digits for a card in any reading, no URL, plain or
@@ -263,28 +281,30 @@ impl Redactor {
             && scheme_separator(raw_value, 0).is_none()
             && !raw_value.contains("%3A")
             && !raw_value.contains("%3a")
-            && !self.sensitive_key(&normalize_key(raw_key))
+            && !self.sensitive_key(raw_key)
     }
 
     /// Text that may quote URLs, like an error message: first the secrets of
     /// each URL, then card numbers anywhere.
-    fn redact_text(&self, text: &str, path: &str, redactions: &mut Vec<Redaction>) -> String {
-        self.redact_nested(text, path, 0, redactions)
+    fn redact_text<'a>(
+        &self,
+        text: &'a str,
+        at: At<'_>,
+        redactions: &mut Vec<Redaction>,
+    ) -> Cow<'a, str> {
+        self.redact_nested(text, at, 0, redactions)
     }
 
-    fn redact_nested(
+    fn redact_nested<'a>(
         &self,
-        text: &str,
-        path: &str,
+        text: &'a str,
+        at: At<'_>,
         depth: u8,
         redactions: &mut Vec<Redaction>,
-    ) -> String {
+    ) -> Cow<'a, str> {
         if depth >= DEEPEST_URL && scheme_separator(text, 0).is_some() {
-            redactions.push(Redaction {
-                path: path.to_owned(),
-                rule: "sensitive_key".to_owned(),
-            });
-            return MASKED.to_owned();
+            record(at, "sensitive_key", redactions);
+            return Cow::Owned(MASKED.to_owned());
         }
         let mut output = String::new();
         let mut copied = 0;
@@ -302,15 +322,16 @@ impl Redactor {
             let stop = (start + trimmed.len()).max(separator + length);
             output.push_str(&text[copied..start]);
             let url = &text[start..stop];
-            output.push_str(&self.redact_url(url, path, depth + 1, redactions));
+            output.push_str(&self.redact_url(url, at, depth + 1, redactions));
             copied = stop;
             searched = end.max(stop);
         }
         if copied == 0 {
-            return mask_secrets(text, path, redactions);
+            return mask_secrets(text, at, redactions);
         }
         output.push_str(&text[copied..]);
-        mask_secrets(&output, path, redactions)
+        mask_field(&mut output, at, redactions);
+        Cow::Owned(output)
     }
 
     /// Credentials, the keys of the query and of the fragment, and card numbers
@@ -318,7 +339,7 @@ impl Redactor {
     fn redact_url(
         &self,
         url: &str,
-        path: &str,
+        at: At<'_>,
         depth: u8,
         redactions: &mut Vec<Redaction>,
     ) -> String {
@@ -336,28 +357,24 @@ impl Redactor {
             let end = base[authority..]
                 .find('/')
                 .map_or(base.len(), |length| authority + length);
-            if let Some(at) = base[authority..end].rfind('@') {
-                base.replace_range(authority..authority + at, MASKED);
-                redactions.push(Redaction {
-                    path: path.to_owned(),
-                    rule: "sensitive_key".to_owned(),
-                });
+            if let Some(user) = base[authority..end].rfind('@') {
+                base.replace_range(authority..authority + user, MASKED);
+                record(at, "sensitive_key", redactions);
             }
         }
         let from = authority.unwrap_or(0);
         let mut output = base[..from].to_owned();
-        output.push_str(&mask_decoded(&base[from..], path, redactions));
+        output.push_str(&mask_decoded(&base[from..], at, redactions));
         if let Some(query) = query {
             output.push('?');
-            let prefix = format!("{path}/query");
-            output.push_str(&self.redact_pairs(query, &prefix, depth, redactions));
+            output.push_str(&self.redact_pairs(query, at.key("query"), depth, redactions));
         }
         if let Some(fragment) = fragment {
             output.push('#');
             let shown = if fragment.contains('=') {
-                self.redact_pairs(fragment, &format!("{path}/fragment"), depth, redactions)
+                self.redact_pairs(fragment, at.key("fragment"), depth, redactions)
             } else {
-                mask_decoded(fragment, path, redactions)
+                mask_decoded(fragment, at, redactions)
             };
             output.push_str(&shown);
         }
@@ -369,25 +386,23 @@ impl Redactor {
     fn redact_object(
         &self,
         map: &mut Map<String, Value>,
-        pointer: &str,
+        at: At<'_>,
         redactions: &mut Vec<Redaction>,
     ) {
         if !map.keys().any(|key| may_hold_a_card(key)) {
             for (key, child) in map.iter_mut() {
-                let path = format!("{pointer}/{}", escape_pointer(key));
-                self.redact_value(key, child, path, redactions);
+                self.redact_value(key, child, at.key(key), redactions);
             }
             return;
         }
         let mut copies = HashMap::new();
         for (key, mut child) in std::mem::take(map) {
             let mut hits = Vec::new();
-            let masked = mask_secrets(&key, pointer, &mut hits);
+            let masked = mask_secrets(&key, at, &mut hits).into_owned();
             let shown = unused_name(masked, map, &mut copies);
             // The path names the masked key, never the original.
-            let path = format!("{pointer}/{}", escape_pointer(&shown));
-            record_under(&shown, pointer, hits, redactions);
-            self.redact_value(&key, &mut child, path, redactions);
+            record_under(&shown, at, hits, redactions);
+            self.redact_value(&key, &mut child, at.key(&shown), redactions);
             map.insert(shown, child);
         }
     }
@@ -396,68 +411,165 @@ impl Redactor {
         &self,
         key: &str,
         value: &mut Value,
-        path: String,
+        at: At<'_>,
         redactions: &mut Vec<Redaction>,
     ) {
-        if self.sensitive_key(&normalize_key(key)) {
+        if self.sensitive_key(key) {
             *value = Value::String(MASKED.to_owned());
-            redactions.push(Redaction {
-                path,
-                rule: "sensitive_key".to_owned(),
-            });
+            record(at, "sensitive_key", redactions);
         } else {
-            walk_json(value, &path, self, redactions);
+            walk_json(value, at, self, redactions);
         }
     }
 
-    fn redact_body(&self, body: &mut BodyCapture, prefix: &str, redactions: &mut Vec<Redaction>) {
-        let Some(text) = body.text.clone() else {
+    fn redact_body(&self, body: &mut BodyCapture, at: At<'_>, redactions: &mut Vec<Redaction>) {
+        let Some(text) = body.text.as_deref() else {
             return;
         };
-        let content_type = body
-            .content_type
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let content_type = ascii_lowercase(body.content_type.as_deref().unwrap_or(""));
         // The cut is masked on the text as it arrived, before anything rewrites
         // it, and once more on the result.
-        let text = if body.truncated {
-            mask_edge_digits(&text, prefix, redactions)
-        } else {
-            text
+        let mut shown = Cow::Borrowed(text);
+        if body.truncated {
+            shown = then(shown, |text| mask_edge_digits(text, at, redactions));
+        }
+        shown = then(shown, |text| {
+            self.redact_content(&content_type, text, at, redactions)
+        });
+        if body.truncated {
+            shown = then(shown, |text| mask_edge_digits(text, at, redactions));
+        }
+        let changed = match shown {
+            Cow::Owned(next) => Some(next),
+            Cow::Borrowed(_) => None,
         };
-        let redacted = if is_json(&content_type) {
-            redact_json_text(&text, prefix, self, redactions)
-        } else if is_form(&content_type) {
-            self.redact_pairs(&text, prefix, 0, redactions)
+        if let Some(next) = changed {
+            body.text = Some(next);
+        }
+    }
+
+    /// The text of a body, read as its content type says.
+    fn redact_content<'a>(
+        &self,
+        content_type: &str,
+        text: &'a str,
+        at: At<'_>,
+        redactions: &mut Vec<Redaction>,
+    ) -> Cow<'a, str> {
+        if is_json(content_type) {
+            Cow::Owned(redact_json_text(text, at, self, redactions))
+        } else if is_form(content_type) {
+            self.redact_pairs(text, at, 0, redactions)
         } else if text.trim_start().starts_with(['{', '[']) {
             // Some senders label JSON as text. It stays as it arrived unless
             // something in it is masked.
             let before = redactions.len();
-            let walked = redact_json_text(&text, prefix, self, redactions);
+            let walked = redact_json_text(text, at, self, redactions);
             if redactions.len() == before {
-                text.clone()
+                Cow::Borrowed(text)
             } else {
-                walked
+                Cow::Owned(walked)
             }
         } else {
-            self.redact_text(&text, prefix, redactions)
-        };
-        let redacted = if body.truncated {
-            mask_edge_digits(&redacted, prefix, redactions)
-        } else {
-            redacted
-        };
-        body.text = Some(redacted);
+            self.redact_text(text, at, redactions)
+        }
     }
 
-    fn sensitive_key(&self, normalized: &str) -> bool {
-        if self.extra_keys.contains(normalized) || EXACT_KEYS.contains(&normalized) {
-            return true;
+    fn sensitive_key(&self, key: &str) -> bool {
+        with_normalized_key(key, |normalized| {
+            self.extra_keys.contains(normalized)
+                || EXACT_KEYS.contains(&normalized)
+                || CONTAINS_KEYS
+                    .iter()
+                    .any(|needle| normalized.contains(needle))
+        })
+    }
+}
+
+/// Where a value sits in the capture, as a JSON pointer. Each step borrows the
+/// one above, and nothing is written until [`At::pointer`].
+#[derive(Clone, Copy)]
+enum At<'a> {
+    Top,
+    Key(&'a At<'a>, &'a str),
+    Index(&'a At<'a>, usize),
+}
+
+impl At<'_> {
+    fn key<'a>(&'a self, name: &'a str) -> At<'a> {
+        At::Key(self, name)
+    }
+
+    fn index(&self, index: usize) -> At<'_> {
+        At::Index(self, index)
+    }
+
+    fn pointer(&self) -> String {
+        let mut pointer = String::new();
+        self.write(&mut pointer);
+        pointer
+    }
+
+    fn write(&self, pointer: &mut String) {
+        match *self {
+            Self::Top => {}
+            Self::Key(above, name) => {
+                above.write(pointer);
+                pointer.push('/');
+                for ch in name.chars() {
+                    match ch {
+                        '~' => pointer.push_str("~0"),
+                        '/' => pointer.push_str("~1"),
+                        other => pointer.push(other),
+                    }
+                }
+            }
+            Self::Index(above, index) => {
+                above.write(pointer);
+                // Writing to a String cannot fail.
+                let _ = write!(pointer, "/{index}");
+            }
         }
-        CONTAINS_KEYS
-            .iter()
-            .any(|needle| normalized.contains(needle))
+    }
+}
+
+fn record(at: At<'_>, rule: &str, redactions: &mut Vec<Redaction>) {
+    redactions.push(Redaction {
+        path: at.pointer(),
+        rule: rule.to_owned(),
+    });
+}
+
+/// Runs a pass over `field`, which only changes when the pass changes it.
+fn rewrite(field: &mut String, pass: impl FnOnce(&str) -> Cow<'_, str>) {
+    let changed = match pass(field) {
+        Cow::Owned(next) => Some(next),
+        Cow::Borrowed(_) => None,
+    };
+    if let Some(next) = changed {
+        *field = next;
+    }
+}
+
+/// Runs one more pass over the result of another.
+fn then<'a>(first: Cow<'a, str>, pass: impl FnOnce(&str) -> Cow<'_, str>) -> Cow<'a, str> {
+    let changed = match pass(&first) {
+        Cow::Owned(next) => Some(next),
+        Cow::Borrowed(_) => None,
+    };
+    changed.map_or(first, Cow::Owned)
+}
+
+fn mask_field(field: &mut String, at: At<'_>, redactions: &mut Vec<Redaction>) {
+    rewrite(field, |text| mask_secrets(text, at, redactions));
+}
+
+/// `text` in ASCII lowercase, which header names and content types mostly are.
+fn ascii_lowercase(text: &str) -> Cow<'_, str> {
+    if text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(text.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(text)
     }
 }
 
@@ -469,57 +581,51 @@ const FORM_SET: &AsciiSet = &NON_ALPHANUMERIC
 
 fn redact_json_text(
     text: &str,
-    prefix: &str,
+    at: At<'_>,
     redactor: &Redactor,
     redactions: &mut Vec<Redaction>,
 ) -> String {
     match serde_json::from_str::<Value>(text) {
         Ok(mut value) => {
-            walk_json(&mut value, prefix, redactor, redactions);
+            walk_json(&mut value, at, redactor, redactions);
             serde_json::to_string(&value)
-                .unwrap_or_else(|_| tolerant_json(text, prefix, redactor, redactions))
+                .unwrap_or_else(|_| tolerant_json(text, at, redactor, redactions))
         }
-        Err(_) => tolerant_json(text, prefix, redactor, redactions),
+        Err(_) => tolerant_json(text, at, redactor, redactions),
     }
 }
 
-fn walk_json(
-    value: &mut Value,
-    pointer: &str,
-    redactor: &Redactor,
-    redactions: &mut Vec<Redaction>,
-) {
-    if let Some(text) = json_number(value) {
-        let masked = mask_secrets(&text, pointer, redactions);
-        if masked != text {
-            *value = Value::String(masked);
-        }
-        return;
-    }
+fn walk_json(value: &mut Value, at: At<'_>, redactor: &Redactor, redactions: &mut Vec<Redaction>) {
     match value {
-        Value::Object(map) => redactor.redact_object(map, pointer, redactions),
+        Value::Number(number) => {
+            // Up to twelve digits there is no card, and most numbers stop here.
+            if number
+                .as_i64()
+                .is_some_and(|whole| whole.unsigned_abs() < 1_000_000_000_000)
+            {
+                return;
+            }
+            let text = number.to_string();
+            if let Cow::Owned(masked) = mask_secrets(&text, at, redactions) {
+                *value = Value::String(masked);
+            }
+        }
+        Value::Object(map) => redactor.redact_object(map, at, redactions),
         Value::Array(items) => {
             for (index, item) in items.iter_mut().enumerate() {
-                walk_json(item, &format!("{pointer}/{index}"), redactor, redactions);
+                walk_json(item, at.index(index), redactor, redactions);
             }
         }
         Value::String(text) => {
-            *text = redactor.redact_text(text, pointer, redactions);
+            rewrite(text, |text| redactor.redact_text(text, at, redactions));
         }
         _ => {}
     }
 }
 
-fn json_number(value: &Value) -> Option<String> {
-    match value {
-        Value::Number(number) => Some(number.to_string()),
-        _ => None,
-    }
-}
-
 fn tolerant_json(
     text: &str,
-    prefix: &str,
+    at: At<'_>,
     redactor: &Redactor,
     redactions: &mut Vec<Redaction>,
 ) -> String {
@@ -542,16 +648,13 @@ fn tolerant_json(
                 let after = skip_ws(text, key_end + 1);
                 if after < text.len()
                     && text.as_bytes()[after] == b':'
-                    && redactor.sensitive_key(&normalize_key(key))
+                    && redactor.sensitive_key(key)
                 {
                     output.push_str(&text[index..=key_end]);
                     output.push(':');
                     output.push_str(&format!("\"{MASKED}\""));
-                    let shown = mask_secrets(key, prefix, &mut Vec::new());
-                    redactions.push(Redaction {
-                        path: format!("{prefix}/{}", escape_pointer(&shown)),
-                        rule: "sensitive_key".to_owned(),
-                    });
+                    let shown = mask_secrets(key, at, &mut Vec::new());
+                    record(at.key(&shown), "sensitive_key", redactions);
                     index = skip_value(text, skip_ws(text, after + 1));
                     continue;
                 }
@@ -565,7 +668,10 @@ fn tolerant_json(
             .unwrap_or(1);
     }
     // The strings it copied get the same rule as the strings of JSON that parses.
-    redactor.redact_text(&output, prefix, redactions)
+    rewrite(&mut output, |text| {
+        redactor.redact_text(text, at, redactions)
+    });
+    output
 }
 
 // Every quote that an even number of backslashes precedes, in order.
@@ -658,39 +764,61 @@ fn skip_container(text: &str, start: usize) -> usize {
     text.len()
 }
 
-fn mask_secrets(text: &str, path: &str, redactions: &mut Vec<Redaction>) -> String {
+/// Masks the card numbers and CLABEs in `text`.
+fn mask_secrets<'a>(text: &'a str, at: At<'_>, redactions: &mut Vec<Redaction>) -> Cow<'a, str> {
     let bytes = text.as_bytes();
     let mut output = String::new();
     let mut copied = 0;
     let mut index = 0;
+    let mut pointer = None;
     while index < bytes.len() {
         if !bytes[index].is_ascii_digit() {
             index += 1;
             continue;
         }
-        let run = Run::read(bytes, index);
-        for secret in run.secrets() {
-            output.push_str(&text[copied..run.positions[secret.first]]);
-            output.push_str(&mask_digits(&run.digits[secret.first..secret.end]));
-            copied = run.positions[secret.end - 1] + 1;
-            if !redactions
-                .iter()
-                .any(|item| item.path == path && item.rule == secret.rule)
-            {
-                redactions.push(Redaction {
-                    path: path.to_owned(),
-                    rule: secret.rule.to_owned(),
-                });
+        let end = run_end(bytes, index);
+        // Most runs are too short to hold a number, and cost nothing.
+        if may_hold_a_card(&text[index..end]) {
+            let run = Run::read(bytes, index, end);
+            for secret in run.secrets() {
+                output.push_str(&text[copied..run.positions[secret.first]]);
+                output.push_str(&mask_digits(&run.digits[secret.first..secret.end]));
+                copied = run.positions[secret.end - 1] + 1;
+                let path = pointer.get_or_insert_with(|| at.pointer());
+                if !redactions
+                    .iter()
+                    .any(|item| item.path == *path && item.rule == secret.rule)
+                {
+                    redactions.push(Redaction {
+                        path: path.clone(),
+                        rule: secret.rule.to_owned(),
+                    });
+                }
             }
         }
-        index = run.end;
+        index = end;
     }
     // A secret always ends after the first byte, so zero means there was none.
     if copied == 0 {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     }
     output.push_str(&text[copied..]);
-    output
+    Cow::Owned(output)
+}
+
+/// The first byte after the run that starts with the digit at `start`: digits
+/// that single spaces or hyphens may split into groups.
+fn run_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while let Some(&byte) = bytes.get(end) {
+        let splits =
+            matches!(byte, b' ' | b'-') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit);
+        if !(byte.is_ascii_digit() || splits) {
+            break;
+        }
+        end += 1;
+    }
+    end
 }
 
 /// Digits that single spaces or hyphens may split into groups.
@@ -700,8 +828,6 @@ struct Run {
     positions: Vec<usize>,
     /// The index in `digits` where each group starts.
     groups: Vec<usize>,
-    /// The first byte after the run.
-    end: usize,
 }
 
 /// Digits `first..end` of a run, which have to be masked.
@@ -712,25 +838,20 @@ struct Secret {
 }
 
 impl Run {
-    fn read(bytes: &[u8], start: usize) -> Self {
+    /// The run in `start..end`, as [`run_end`] delimits it.
+    fn read(bytes: &[u8], start: usize, end: usize) -> Self {
         let mut run = Self {
-            digits: String::new(),
-            positions: Vec::new(),
+            digits: String::with_capacity(end - start),
+            positions: Vec::with_capacity(end - start),
             groups: vec![0],
-            end: start,
         };
-        while let Some(&byte) = bytes.get(run.end) {
+        for (position, &byte) in bytes.iter().enumerate().take(end).skip(start) {
             if byte.is_ascii_digit() {
                 run.digits.push(char::from(byte));
-                run.positions.push(run.end);
-            } else if matches!(byte, b' ' | b'-')
-                && bytes.get(run.end + 1).is_some_and(u8::is_ascii_digit)
-            {
-                run.groups.push(run.digits.len());
+                run.positions.push(position);
             } else {
-                break;
+                run.groups.push(run.digits.len());
             }
-            run.end += 1;
         }
         run
     }
@@ -787,7 +908,11 @@ fn merge(found: &mut Vec<Secret>, secret: Secret) {
 /// Masks the digits that touch the cut of a truncated body, however they are
 /// written: plain or percent-encoded, with a space, a hyphen or a `+` between
 /// groups, or the escape of one.
-fn mask_edge_digits(text: &str, path: &str, redactions: &mut Vec<Redaction>) -> String {
+fn mask_edge_digits<'a>(
+    text: &'a str,
+    at: At<'_>,
+    redactions: &mut Vec<Redaction>,
+) -> Cow<'a, str> {
     let bytes = text.as_bytes();
     // The cut can leave half an escape.
     let end = bytes.len()
@@ -818,15 +943,12 @@ fn mask_edge_digits(text: &str, path: &str, redactions: &mut Vec<Redaction>) -> 
         }
     }
     if start >= end {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     }
     let mut output = text[..start].to_owned();
     output.push_str(MASKED);
-    redactions.push(Redaction {
-        path: path.to_owned(),
-        rule: "truncated_digits".to_owned(),
-    });
-    output
+    record(at, "truncated_digits", redactions);
+    Cow::Owned(output)
 }
 
 /// Whether `bytes` ends with the escape of a digit or of what splits digit
@@ -897,15 +1019,33 @@ fn luhn_ok(digits: &str) -> bool {
     sum.is_multiple_of(10)
 }
 
-pub(crate) fn normalize_key(key: &str) -> String {
+/// What a key is compared by: lowercase, without `_`, `-` or spaces.
+fn normalized_chars(key: &str) -> impl Iterator<Item = char> {
     key.chars()
-        .filter(|ch| *ch != '_' && *ch != '-' && *ch != ' ')
-        .flat_map(|ch| ch.to_lowercase())
-        .collect()
+        .filter(|ch| !matches!(ch, '_' | '-' | ' '))
+        .flat_map(char::to_lowercase)
 }
 
-fn escape_pointer(value: &str) -> String {
-    value.replace('~', "~0").replace('/', "~1")
+fn normalize_key(key: &str) -> String {
+    normalized_chars(key).collect()
+}
+
+/// Runs `check` on the normalized key, which stays on the stack unless it is
+/// longer than keys usually are.
+fn with_normalized_key(key: &str, check: impl FnOnce(&str) -> bool) -> bool {
+    let mut buffer = [0_u8; 64];
+    let mut used = 0;
+    for ch in normalized_chars(key) {
+        if used + ch.len_utf8() > buffer.len() {
+            return check(&normalize_key(key));
+        }
+        used += ch.encode_utf8(&mut buffer[used..]).len();
+    }
+    match std::str::from_utf8(&buffer[..used]) {
+        Ok(normalized) => check(normalized),
+        // Only whole characters were written; never skip the check anyway.
+        Err(_) => check(&normalize_key(key)),
+    }
 }
 
 /// `name`, numbered when the object already has it: two card numbers can share
@@ -931,11 +1071,11 @@ fn unused_name(
 
 /// Files the hits found in a key under the masked key, so that no record
 /// repeats the original.
-fn record_under(shown: &str, pointer: &str, hits: Vec<Redaction>, redactions: &mut Vec<Redaction>) {
+fn record_under(shown: &str, at: At<'_>, hits: Vec<Redaction>, redactions: &mut Vec<Redaction>) {
     if hits.is_empty() {
         return;
     }
-    let path = format!("{pointer}/{}", escape_pointer(shown));
+    let path = at.key(shown).pointer();
     redactions.extend(hits.into_iter().map(|hit| Redaction {
         path: path.clone(),
         rule: hit.rule,
@@ -945,10 +1085,10 @@ fn record_under(shown: &str, pointer: &str, hits: Vec<Redaction>, redactions: &m
 /// Reads a piece of a query or a form as written, then with its escapes
 /// decoded, and masks each reading. Decoding joins digits, which can hide a
 /// number that shows while they are apart. The result has `+` as a space.
-fn mask_every_reading(raw: &str, path: &str, redactions: &mut Vec<Redaction>) -> String {
-    let written = mask_secrets(raw, path, redactions);
+fn mask_every_reading(raw: &str, at: At<'_>, redactions: &mut Vec<Redaction>) -> String {
+    let written = mask_secrets(raw, at, redactions);
     let apart = percent_decode(&written.replace('+', KEPT_PLUS));
-    mask_secrets(&apart, path, redactions).replace(KEPT_PLUS, " ")
+    mask_secrets(&apart, at, redactions).replace(KEPT_PLUS, " ")
 }
 
 /// Where the next `://` at or after `from` is, and how long it is: JSON can
@@ -986,17 +1126,19 @@ fn url_end(text: &str, separator: usize) -> usize {
 
 /// Masks a percent-encoded part of a URL. It stays encoded unless a card number
 /// shows up once it is decoded.
-fn mask_decoded(text: &str, path: &str, redactions: &mut Vec<Redaction>) -> String {
+fn mask_decoded<'a>(text: &'a str, at: At<'_>, redactions: &mut Vec<Redaction>) -> Cow<'a, str> {
     // Masking part of a text could split a number that the whole text shows, so
     // this only acts where there is something to decode.
     if !text.contains('%') {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     }
     // As written first: decoding can join numbers that were apart.
-    let written = mask_secrets(text, path, redactions);
+    let written = mask_secrets(text, at, redactions);
     let decoded = percent_decode(&written);
-    let masked = mask_secrets(&decoded, path, redactions);
-    if masked == decoded { written } else { masked }
+    match mask_secrets(&decoded, at, redactions) {
+        Cow::Owned(masked) => Cow::Owned(masked),
+        Cow::Borrowed(_) => written,
+    }
 }
 
 // In a query string and in a form, `+` is a space.
@@ -1023,6 +1165,47 @@ mod tests {
     use super::*;
     use crate::capture::Capture;
     use proptest::prop_assert;
+
+    fn redacted_json(body: String) -> String {
+        let mut capture: Capture =
+            serde_json::from_str(include_str!("../tests/fixtures/capture_v1.json")).unwrap();
+        capture.request.body.content_type = Some("application/json".to_owned());
+        capture.request.body.text = Some(body);
+        capture.request.body.truncated = false;
+        Redactor::new(&[], &[]).apply(&mut capture);
+        capture.request.body.text.unwrap_or_default()
+    }
+
+    // Short numbers are skipped without being written out: this is the border.
+    #[test]
+    fn cards_sent_as_json_numbers_are_masked() {
+        for (number, shown) in [
+            ("4222222222222", "\"•••• 2222\""),
+            ("-4222222222222", "\"-•••• 2222\""),
+            ("4242424242424242", "\"•••• 4242\""),
+            ("999999999999", "999999999999"),
+            ("-999999999999", "-999999999999"),
+        ] {
+            assert_eq!(
+                redacted_json(format!("{{\"n\":{number}}}")),
+                format!("{{\"n\":{shown}}}")
+            );
+        }
+    }
+
+    // A key is compared on the stack up to a length, and on the heap past it.
+    #[test]
+    fn sensitive_keys_are_found_whatever_their_length() {
+        for filler in ["x", "é", "_x"] {
+            for length in 0..90 {
+                let key = format!("{}Pass_Word", filler.repeat(length));
+                assert_eq!(
+                    redacted_json(format!("{{\"{key}\":\"hunter2\"}}")),
+                    format!("{{\"{key}\":\"[redacted]\"}}")
+                );
+            }
+        }
+    }
 
     #[test]
     fn known_pan_and_clabe() {

@@ -50,6 +50,7 @@ name = "overhead"
 harness = false
 
 [dev-dependencies]
+dhat = "0.3.3"
 insta = "1.48.0"
 proptest = "1.12.0"
 sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runtime-tokio"] }
