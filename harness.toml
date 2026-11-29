@@ -335,6 +335,7 @@ dev = [
   "tokio",
   "proptest",
   "insta",
+  "dhat",
   "reqwest",
   "rmcp",
   "tower",
